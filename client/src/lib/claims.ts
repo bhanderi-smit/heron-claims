@@ -1,7 +1,14 @@
 import type {
+  ApproverGroupType,
+  ClaimPriority,
   ClaimStatus,
+  CommentType,
+  CoverType,
   ExtractedFieldResult,
   ExtractionStatus,
+  RuleCondition,
+  RuleField,
+  RuleOperator,
   TypeOfLoss,
 } from '../types/api';
 
@@ -56,6 +63,82 @@ export const TYPE_OF_LOSS_OPTIONS: TypeOfLoss[] = [
   'ACCIDENTAL_DAMAGE',
   'OTHER',
 ];
+
+export const COVER_TYPE_LABELS: Record<CoverType, string> = {
+  HOME: 'Home',
+  CONTENTS: 'Contents',
+  LANDLORD: 'Landlord',
+};
+
+export const COVER_TYPE_OPTIONS: CoverType[] = ['HOME', 'CONTENTS', 'LANDLORD'];
+
+export const CLAIM_PRIORITY_LABELS: Record<ClaimPriority, string> = {
+  LOW: 'Low',
+  NORMAL: 'Normal',
+  HIGH: 'High',
+  URGENT: 'Urgent',
+};
+
+export const CLAIM_PRIORITY_STYLES: Record<ClaimPriority, string> = {
+  LOW: 'bg-slate-100 text-slate-700 border-slate-200',
+  NORMAL: 'bg-sky-50 text-sky-800 border-sky-200',
+  HIGH: 'bg-orange-100 text-orange-800 border-orange-200',
+  URGENT: 'bg-rose-100 text-rose-800 border-rose-300',
+};
+
+export const APPROVER_GROUP_LABELS: Record<ApproverGroupType, string> = {
+  ALL_ADJUSTERS: 'All Adjusters',
+  ALL_ADMINS: 'All Admins',
+  NAMED_USERS: 'Named Users',
+};
+
+export const RULE_FIELD_LABELS: Record<RuleField, string> = {
+  amount_claimed: 'Amount Claimed',
+  type_of_loss: 'Type of Loss',
+  cover_type: 'Cover Type',
+  days_from_incident_to_receipt: 'Days from Incident to Receipt',
+};
+
+export const RULE_OPERATOR_LABELS: Record<RuleOperator, string> = {
+  EQUALS: 'equals',
+  DOES_NOT_EQUAL: 'does not equal',
+  GREATER_THAN: 'is greater than',
+  LESS_THAN: 'is less than',
+  IS_ONE_OF: 'is one of',
+};
+
+export const COMMENT_TYPE_LABELS: Record<CommentType, string> = {
+  INFO_REQUEST: 'Info Requested',
+  INFO_RESPONSE: 'Handler Response',
+  NOTE: 'Note',
+};
+
+export const COMMENT_TYPE_STYLES: Record<CommentType, string> = {
+  INFO_REQUEST: 'bg-orange-100 text-orange-900 border-orange-200',
+  INFO_RESPONSE: 'bg-emerald-100 text-emerald-900 border-emerald-200',
+  NOTE: 'bg-slate-100 text-slate-700 border-slate-200',
+};
+
+export function formatRuleConditionValue(condition: RuleCondition): string {
+  const formatSingle = (v: string | number): string => {
+    const s = String(v);
+    if (condition.field === 'type_of_loss' && s in TYPE_OF_LOSS_LABELS) {
+      return TYPE_OF_LOSS_LABELS[s as TypeOfLoss];
+    }
+    if (condition.field === 'cover_type' && s in COVER_TYPE_LABELS) {
+      return COVER_TYPE_LABELS[s as CoverType];
+    }
+    if (condition.field === 'days_from_incident_to_receipt') {
+      return `${s} day(s)`;
+    }
+    return s;
+  };
+
+  if (Array.isArray(condition.value)) {
+    return `[${condition.value.map(formatSingle).join(', ')}]`;
+  }
+  return formatSingle(condition.value);
+}
 
 export function formatConfidenceMeta<T>(field: ExtractedFieldResult<T> | undefined): {
   label: string;

@@ -26,6 +26,11 @@ export function AppShell() {
 
   if (user?.role === 'ADMIN') {
     navItems.push(
+      {
+        to: '/admin/approval-rules',
+        label: 'Approval Rules',
+        active: location.pathname.startsWith('/admin/approval-rules'),
+      },
       { to: '/admin/users', label: 'Users', active: location.pathname.startsWith('/admin/users') },
       {
         to: '/admin/settings',

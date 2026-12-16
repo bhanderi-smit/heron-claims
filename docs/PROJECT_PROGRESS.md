@@ -1,6 +1,6 @@
 # Heron Claims — Project Progress & Milestone Roadmap (M0–M7)
 
-> **Current Phase**: `M3 (M3.1 + M3.2) — Approved by User; Ready for M4.1`
+> **Current Phase**: `M4.1 + M4.2 — Approved by User; Ready for M4.3`
 > **Authoritative Inputs**: `docs/ASSIGNMENT.md`, `samples/`, `docs/ARCHITECTURE.md`, `docs/DECISIONS.md`, `docs/REQUIREMENTS_TRACEABILITY.md`
 > **Rule**: M0 is approved (`2026-12-16`). Every post-M0 feature (`M1.1`–`M7.3`, or approved milestone pair) MUST still stop at Step 4 for Implementation Plan & Dependency Approval before coding.
 
@@ -182,34 +182,38 @@ This roadmap is derived directly from `docs/ASSIGNMENT.md` (16 mandatory require
 ### M4: Approval Rules, Workflow State Machine & Business-Day Deadlines
 
 #### `M4.1` — Dynamic Approval Rules CRUD, Reordering & Ordered Rule Evaluator
-- **Status**: `[ ]` Not Started
+- **Status**: `[x]` Approved by User (`2026-12-16`)
 - **Dependencies**: `M3.2`
 - **Scope**:
-  - `server/src/domain/` deterministic rule engine: `AND`/`OR` combinators, 5 operators (`EQUALS`, `DOES_NOT_EQUAL`, `GREATER_THAN`, `LESS_THAN`, `IS_ONE_OF`), 4 fields (`amount_claimed`, `type_of_loss`, `cover_type`, `days_from_incident_to_receipt`), ascending `priority_order`, first-match-wins, `AUTO_DENY` vs `REQUIRE_APPROVAL` (`1..3` from `ALL_ADJUSTERS`/`ALL_ADMINS`/`NAMED_USERS`, priority `LOW`/`NORMAL`/`HIGH`/`URGENT`), and default fallback (`1` `ALL_ADJUSTERS` `NORMAL`).
-  - `GET/POST/PATCH/DELETE /api/v1/approval-rules` and `PUT /api/v1/approval-rules/reorder` (`ADMIN` only, audited in `audit_logs`).
-  - React Admin Approval Rules builder UI (add, edit, reorder, toggle active, delete).
+  - `server/src/domain/approvalRules.ts` & `schemas.ts`: deterministic rule engine with `AND`/`OR` combinators, 5 operators (`EQUALS`, `DOES_NOT_EQUAL`, `GREATER_THAN`, `LESS_THAN`, `IS_ONE_OF`), 4 fields (`amount_claimed` in minor units, `type_of_loss`, `cover_type`, `days_from_incident_to_receipt` in `org.timezone` clamped `>= 0` or `false` when `incident_date` is `null`), ascending `priority_order`, first-match-wins, `AUTO_DENY` vs `REQUIRE_APPROVAL` (`1..3` from `ALL_ADJUSTERS`/`ALL_ADMINS`/`NAMED_USERS`, priority `LOW`/`NORMAL`/`HIGH`/`URGENT`), and default fallback (`1` `ALL_ADJUSTERS` `NORMAL`, `Default: 1 Adjuster (Normal)`).
+  - `GET/POST/PATCH/DELETE /api/v1/approval-rules` and `PUT /api/v1/approval-rules/reorder` (`ADMIN` only, tenant-scoped `404`, audited in `audit_logs` `entity_type = 'APPROVAL_RULE'`).
+  - React Admin Approval Rules builder UI (`/admin/approval-rules`, `ApprovalRulesPage.tsx`, `ApprovalRuleModal.tsx`): list, create/edit modal with dynamic conditions, move up/down reorder, toggle active, delete, and fallback card.
 - **Measurable Acceptance Criteria**:
   1. Unit matrix passes for all 5 operators, `AND`/`OR`, missing `incident_date` (`days_from_incident_to_receipt` -> `false`), priority ordering (first match wins), `AUTO_DENY`, and 0-match fallback.
   2. Non-Admin requests to `/approval-rules` return `403`.
   3. Browser E2E: Admin creates 2 ordered rules, reorders them, toggles one off, and verifies persistence + audit entry.
-- **Automated Verification**: Exhaustive Vitest rule-engine unit tests + API integration tests + Antigravity Browser check.
-- **Evidence Log**: _Pending M4.1 execution._
+- **Automated Verification**: Exhaustive Vitest rule-engine unit tests (`tests/unit/approval-rules.test.ts`) + real Docker/Nginx/MySQL integration tests (`tests/integration/m4-rules-and-workflow.test.ts`).
+- **Evidence Log (`2026-12-16`)**:
+  - `docker compose up -d --build` exited `0`; all 8 runtime containers `Up (healthy)`; `server/` & `client/` compiled cleanly inside `node:26-alpine` with zero new npm packages or DB migrations.
+  - `docker compose --profile test run --rm --build test-runner` passed **9 test files, 50/50 tests** in `3.35s`, including `tests/unit/approval-rules.test.ts` (5 tests: timezone-aware calendar-day diffs, all 5 operators x 4 fields with minor-unit precision, `null` field/`incident_date` -> `false`, `AND`/`OR`, inactive skipping, ascending priority first-match-wins, `AUTO_DENY`, default fallback, schema validation) and M4.1 integration tests (Admin CRUD, `PUT /reorder`, toggle active, delete + order compaction, `NAMED_USERS` validation, non-Admin `403`, cross-org `404`, `APPROVAL_RULE` audit logs).
+  - Live Nginx verified `/admin/approval-rules` -> `200 text/html`; user manual walkthrough completed & approved.
 
 #### `M4.2` — 7-State Workflow Transitions, Approver ≠ Acknowledger & Reassignment
-- **Status**: `[ ]` Not Started
+- **Status**: `[x]` Approved by User (`2026-12-16`)
 - **Dependencies**: `M4.1`
 - **Scope**:
-  - Endpoints: `/acknowledge` (`422 POLICY_REQUIRED` if no `policy_id`), `/settlement`, `/approve`, `/deny`, `/request-info`, `/respond-info`, `/reassign`.
-  - Enforces: `actor.id !== claim.acknowledgedByUserId` on `/approve` (`403 APPROVER_CANNOT_BE_ACKNOWLEDGER`, even for `ADMIN`); `settlementAmount` edit while `IN_ASSESSMENT` invalidates all prior approvals in current `assessment_cycle`; `respond-info` increments `assessment_cycle`, clears `settlementAmount`, and re-evaluates approval rules; `reassign` (`ADMIN` only) updates `claim_approver_assignments` (`NAMED_USERS`) and rejects `required_approvals_count > approverUserIds.length` with `400`.
-  - Updates `claim_decider_history` and enforces Adjuster visibility SQL predicate on `GET /claims` & `GET /claims/:id`.
-  - React Claim Detail workflow actions bar, settlement input, approval progress tracker, comments/info-request thread, and Admin reassignment modal.
+  - Endpoints in `server/src/api/routes/claims.ts`: `/acknowledge` (`422 POLICY_REQUIRED` if no `policy_id`), `/settlement` (identical no-op vs invalidating active cycle approvals), `/approve` (`403 APPROVER_CANNOT_BE_ACKNOWLEDGER`, `422 SETTLEMENT_AMOUNT_REQUIRED`, `409 ALREADY_APPROVED_IN_CYCLE`, minor-unit `excess_snapshot` & `amount_payable`), `/deny`, `/request-info`, `/respond-info` (single transaction: `assessment_cycle += 1`, invalidates active approvals, clears `settlement_amount`, re-evaluates rules), `/reassign` (`ADMIN` only, `NAMED_USERS`, rejects acknowledger & insufficient `eligibleNew + preservedValid < required`).
+  - Enriched `GET /api/v1/claims/:id` with live `approvals`, `assignedApprovers`, and `comments`, and added `approverId` filter on `GET /api/v1/claims`, preserving Adjuster visibility SQL predicate (`claim_decider_history`) and Handler DOB redaction (`E1`).
+  - React Claim Detail workflow UI (`ClaimWorkflowBar.tsx`, `ReassignApproversModal.tsx`, `ClaimDetailPage.tsx`, `ClaimsListPage.tsx`): workflow actions bar, self-acknowledge warning, settlement input with reset warning, approval progress tracker, comments/info-request thread, financial/denial summary cards, Admin reassignment modal, and Claims List priority badges + Admin approver filter.
 - **Measurable Acceptance Criteria**:
   1. Acknowledger (including `ADMIN`) attempting `POST /approve` receives `403 APPROVER_CANNOT_BE_ACKNOWLEDGER`.
   2. Claim requiring 2 approvals stays `IN_ASSESSMENT` after 1 approval; editing `settlementAmount` invalidates that approval (`invalidated_at IS NOT NULL`); 2 fresh approvals from distinct users transition claim to `APPROVED` and snapshot `excess_snapshot` & `amount_payable`.
   3. `request-info` -> `INFORMATION_REQUESTED` -> `respond-info` re-evaluates rules and increments `assessment_cycle`.
   4. Adjuster cannot read claims in `REPORTED` or claims assigned only to other `NAMED_USERS`, unless present in `claim_decider_history`.
-- **Automated Verification**: Vitest state-machine unit tests + integration lifecycle/RBAC tests + Antigravity Browser multi-role E2E.
-- **Evidence Log**: _Pending M4.2 execution._
+- **Automated Verification**: Real Docker/MySQL/Nginx integration suite (`tests/integration/m4-rules-and-workflow.test.ts`).
+- **Evidence Log (`2026-12-16`)**:
+  - Verified in `tests/integration/m4-rules-and-workflow.test.ts` (part of **9 files, 50/50 tests** passing in `3.35s` inside Docker `test-runner`): `422 POLICY_REQUIRED`, default fallback, `AUTO_DENY` -> final `DENIED`, `422 SETTLEMENT_AMOUNT_REQUIRED`, identical settlement no-op vs settlement edit invalidating current-cycle approvals, `409 ALREADY_APPROVED_IN_CYCLE`, dual approval -> `APPROVED` with immutable `excess_snapshot` and minor-unit `amount_payable` (including `0.00` payable when `settlement < excess`), strict `403 APPROVER_CANNOT_BE_ACKNOWLEDGER` for `ADMIN` in `NAMED_USERS`, `request-info` -> `respond-info` cycle increment/settlement clear/rule re-evaluation, manual `deny`, Admin `reassign` (`400 INVALID_REASSIGNMENT_TARGET`, `400 INSUFFICIENT_APPROVERS`, preserved approval), `409 VERSION_CONFLICT`, `approverId` filter, Adjuster visibility predicate, Handler DOB redaction, and cross-org `404`.
+  - User manual walkthrough completed & approved (`2026-12-16`).
 
 #### `M4.3` — Business-Day Deadlines, 1-Min Overdue Worker & All 3 Email Triggers
 - **Status**: `[ ]` Not Started

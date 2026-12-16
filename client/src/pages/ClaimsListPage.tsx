@@ -1,10 +1,12 @@
-import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { ClaimUploadModal } from '../components/ClaimUploadModal';
 import { useAuth } from '../context/AuthContext';
 import { apiFetch } from '../lib/api';
 import {
+  CLAIM_PRIORITY_LABELS,
+  CLAIM_PRIORITY_STYLES,
   CLAIM_STATUS_LABELS,
   CLAIM_STATUS_STYLES,
   EXTRACTION_STATUS_LABELS,
@@ -14,7 +16,7 @@ import {
   TYPE_OF_LOSS_OPTIONS,
 } from '../lib/claims';
 import { formatCurrencyAmount } from '../lib/timezones';
-import type { PaginatedClaimsResponse } from '../types/api';
+import type { PaginatedClaimsResponse, UserDto } from '../types/api';
 
 export function ClaimsListPage() {
   const { user, organisation } = useAuth();
@@ -23,6 +25,7 @@ export function ClaimsListPage() {
 
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
+  const [approverFilter, setApproverFilter] = useState('');
   const [lossFilter, setLossFilter] = useState('');
   const [extractionFilter, setExtractionFilter] = useState('');
   const [overdueOnly, setOverdueOnly] = useState(false);
@@ -33,8 +36,18 @@ export function ClaimsListPage() {
   const [showUploadModal, setShowUploadModal] = useState(false);
 
   const canUpload = user?.role === 'HANDLER' || user?.role === 'ADMIN';
+  const isAdmin = user?.role === 'ADMIN';
   const currency = organisation?.currency ?? 'GBP';
   const displayTz = user?.timezone ?? organisation?.timezone ?? 'Europe/London';
+
+  const approverUsersQuery = useQuery({
+    queryKey: ['users', 'active-approvers'],
+    enabled: isAdmin,
+    queryFn: () => apiFetch<{ data: UserDto[] }>('/api/v1/users?isActive=true'),
+  });
+  const approverOptions = (approverUsersQuery.data?.data ?? []).filter(
+    (u) => u.role === 'ADJUSTER' || u.role === 'ADMIN',
+  );
 
   const {
     data,
@@ -48,6 +61,7 @@ export function ClaimsListPage() {
       'claims',
       search.trim(),
       statusFilter,
+      approverFilter,
       lossFilter,
       extractionFilter,
       overdueOnly,
@@ -63,6 +77,7 @@ export function ClaimsListPage() {
       });
       if (search.trim()) params.set('q', search.trim());
       if (statusFilter) params.set('status', statusFilter);
+      if (approverFilter) params.set('approverId', approverFilter);
       if (lossFilter) params.set('typeOfLoss', lossFilter);
       if (extractionFilter) params.set('extractionStatus', extractionFilter);
       if (overdueOnly) params.set('overdueOnly', 'true');
@@ -127,6 +142,22 @@ export function ClaimsListPage() {
             </option>
           ))}
         </select>
+
+        {isAdmin && (
+          <select
+            value={approverFilter}
+            onChange={(e) => setApproverFilter(e.target.value)}
+            aria-label="Filter by assigned approver"
+            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900"
+          >
+            <option value="">All approvers</option>
+            {approverOptions.map((u) => (
+              <option key={u.id} value={u.id}>
+                Pending: {u.fullName} ({u.role})
+              </option>
+            ))}
+          </select>
+        )}
 
         <select
           value={lossFilter}
@@ -249,6 +280,13 @@ export function ClaimsListPage() {
                       >
                         {EXTRACTION_STATUS_LABELS[claim.extractionStatus]}
                       </span>
+                      {claim.priority && (
+                        <span
+                          className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-semibold ${CLAIM_PRIORITY_STYLES[claim.priority]}`}
+                        >
+                          {CLAIM_PRIORITY_LABELS[claim.priority]}
+                        </span>
+                      )}
                     </div>
                   </td>
 

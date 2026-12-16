@@ -2,6 +2,7 @@ import { createBrowserRouter } from 'react-router';
 import { HomeView } from './App';
 import { AppShell } from './components/AppShell';
 import { RequireAuth, RequireRole } from './components/RouteGuards';
+import { ApprovalRulesPage } from './pages/ApprovalRulesPage';
 import { ClaimDetailPage } from './pages/ClaimDetailPage';
 import { ClaimsListPage } from './pages/ClaimsListPage';
 import { LoginPage } from './pages/LoginPage';
@@ -37,6 +38,14 @@ export const router = createBrowserRouter([
       {
         path: 'claims/:id',
         element: <ClaimDetailPage />,
+      },
+      {
+        path: 'admin/approval-rules',
+        element: (
+          <RequireRole roles={['ADMIN']}>
+            <ApprovalRulesPage />
+          </RequireRole>
+        ),
       },
       {
         path: 'admin/users',

@@ -3,6 +3,7 @@ import type {
   ApproverGroupType,
   ClaimPriority,
   ClaimStatus,
+  CommentType,
   CoverType,
   ExtractionStatus,
   TypeOfLoss,
@@ -78,6 +79,10 @@ export interface ClaimJoinedRow {
   created_at: Date | string;
   updated_at: Date | string;
 
+  // Optional joined user display names
+  ack_user_name?: string | null;
+  denied_user_name?: string | null;
+
   // Optional joined policy columns (aliased p_*)
   p_id?: string | null;
   p_organisation_id?: string | null;
@@ -113,6 +118,77 @@ export interface ClaimAuditEntryDto {
   createdAt: string;
 }
 
+export interface ClaimApprovalRow {
+  id: string;
+  assessment_cycle: number;
+  approver_user_id: string;
+  approver_name: string;
+  approver_email: string;
+  approver_role: UserRole;
+  settlement_amount_snapshot: string;
+  comment: string | null;
+  invalidated_at: Date | string | null;
+  invalidation_reason: string | null;
+  created_at: Date | string;
+}
+
+export interface ClaimApprovalDto {
+  id: string;
+  assessmentCycle: number;
+  approverUserId: string;
+  approverName: string;
+  approverEmail: string;
+  approverRole: UserRole;
+  settlementAmountSnapshot: string;
+  comment: string | null;
+  invalidatedAt: string | null;
+  invalidationReason: string | null;
+  isActive: boolean;
+  createdAt: string;
+}
+
+export interface ClaimAssignedApproverRow {
+  user_id: string;
+  full_name: string;
+  email: string;
+  role: UserRole;
+  is_active: number | boolean;
+  is_reassigned: number | boolean;
+  assigned_by_user_id: string | null;
+  created_at: Date | string;
+}
+
+export interface ClaimAssignedApproverDto {
+  userId: string;
+  fullName: string;
+  email: string;
+  role: UserRole;
+  isActive: boolean;
+  isReassigned: boolean;
+  assignedByUserId: string | null;
+  createdAt: string;
+}
+
+export interface ClaimCommentRow {
+  id: string;
+  comment_type: CommentType;
+  author_user_id: string;
+  author_name: string;
+  author_role: UserRole;
+  body: string;
+  created_at: Date | string;
+}
+
+export interface ClaimCommentDto {
+  id: string;
+  commentType: CommentType;
+  authorUserId: string;
+  authorName: string;
+  authorRole: UserRole;
+  body: string;
+  createdAt: string;
+}
+
 export interface ClaimSummaryDto {
   id: string;
   organisationId: string;
@@ -127,6 +203,7 @@ export interface ClaimSummaryDto {
   isOverdue: boolean;
   acknowledgedAt: string | null;
   acknowledgedByUserId: string | null;
+  acknowledgedByUserName: string | null;
   sourcePdfFilename: string;
   sourcePdfSizeBytes: number;
   extractionStatus: ExtractionStatus;
@@ -150,6 +227,7 @@ export interface ClaimSummaryDto {
   approvedAt: string | null;
   deniedReason: string | null;
   deniedByUserId: string | null;
+  deniedByUserName: string | null;
   settledAt: string | null;
   version: number;
   createdByType: 'USER' | 'API_KEY';
@@ -161,9 +239,10 @@ export interface ClaimSummaryDto {
 export interface ClaimDetailDto extends ClaimSummaryDto {
   extractedText: string | null;
   history: ClaimAuditEntryDto[];
-  approvals: unknown[];
+  approvals: ClaimApprovalDto[];
+  assignedApprovers: ClaimAssignedApproverDto[];
   payments: unknown[];
-  comments: unknown[];
+  comments: ClaimCommentDto[];
   activeViewers: unknown[];
 }
 
@@ -265,6 +344,7 @@ export function toClaimSummaryDto(
     isOverdue: row.status === 'REPORTED' && now.getTime() > deadline.getTime(),
     acknowledgedAt: toNullableIsoString(row.acknowledged_at),
     acknowledgedByUserId: row.acknowledged_by_user_id,
+    acknowledgedByUserName: row.ack_user_name ?? null,
     sourcePdfFilename: row.source_pdf_filename,
     sourcePdfSizeBytes: Number(row.source_pdf_size_bytes),
     extractionStatus: row.extraction_status,
@@ -288,6 +368,7 @@ export function toClaimSummaryDto(
     approvedAt: toNullableIsoString(row.approved_at),
     deniedReason: row.denied_reason,
     deniedByUserId: row.denied_by_user_id,
+    deniedByUserName: row.denied_user_name ?? null,
     settledAt: toNullableIsoString(row.settled_at),
     version: Number(row.version),
     createdByType: row.created_by_type,
@@ -310,19 +391,77 @@ export function toClaimAuditEntryDto(row: ClaimAuditRow): ClaimAuditEntryDto {
   };
 }
 
+export function toClaimApprovalDto(
+  row: ClaimApprovalRow,
+  currentAssessmentCycle: number,
+): ClaimApprovalDto {
+  const invalidatedAt = toNullableIsoString(row.invalidated_at);
+  const assessmentCycle = Number(row.assessment_cycle);
+  return {
+    id: row.id,
+    assessmentCycle,
+    approverUserId: row.approver_user_id,
+    approverName: row.approver_name,
+    approverEmail: row.approver_email,
+    approverRole: row.approver_role,
+    settlementAmountSnapshot: String(row.settlement_amount_snapshot),
+    comment: row.comment,
+    invalidatedAt,
+    invalidationReason: row.invalidation_reason,
+    isActive: invalidatedAt === null && assessmentCycle === currentAssessmentCycle,
+    createdAt: toIsoString(row.created_at),
+  };
+}
+
+export function toClaimAssignedApproverDto(
+  row: ClaimAssignedApproverRow,
+): ClaimAssignedApproverDto {
+  return {
+    userId: row.user_id,
+    fullName: row.full_name,
+    email: row.email,
+    role: row.role,
+    isActive: Boolean(row.is_active),
+    isReassigned: Boolean(row.is_reassigned),
+    assignedByUserId: row.assigned_by_user_id,
+    createdAt: toIsoString(row.created_at),
+  };
+}
+
+export function toClaimCommentDto(row: ClaimCommentRow): ClaimCommentDto {
+  return {
+    id: row.id,
+    commentType: row.comment_type,
+    authorUserId: row.author_user_id,
+    authorName: row.author_name,
+    authorRole: row.author_role,
+    body: row.body,
+    createdAt: toIsoString(row.created_at),
+  };
+}
+
+export interface ClaimDetailCollections {
+  historyRows: ClaimAuditRow[];
+  approvalRows?: ClaimApprovalRow[];
+  assignedApproverRows?: ClaimAssignedApproverRow[];
+  commentRows?: ClaimCommentRow[];
+}
+
 export function toClaimDetailDto(
   row: ClaimJoinedRow,
   actorRole: UserRole,
-  historyRows: ClaimAuditRow[],
+  collections: ClaimDetailCollections,
   now: Date = new Date(),
 ): ClaimDetailDto {
+  const currentCycle = Number(row.assessment_cycle);
   return {
     ...toClaimSummaryDto(row, actorRole, now),
     extractedText: row.extracted_text,
-    history: historyRows.map(toClaimAuditEntryDto),
-    approvals: [],
+    history: collections.historyRows.map(toClaimAuditEntryDto),
+    approvals: (collections.approvalRows ?? []).map((r) => toClaimApprovalDto(r, currentCycle)),
+    assignedApprovers: (collections.assignedApproverRows ?? []).map(toClaimAssignedApproverDto),
     payments: [],
-    comments: [],
+    comments: (collections.commentRows ?? []).map(toClaimCommentDto),
     activeViewers: [],
   };
 }

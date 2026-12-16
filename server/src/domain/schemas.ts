@@ -321,6 +321,7 @@ const SORT_DIRECTIONS = ['asc', 'desc'] as const;
 
 export const listClaimsQuerySchema = z.object({
   status: claimStatusSchema.optional(),
+  approverId: uuidV7Schema.optional(),
   typeOfLoss: typeOfLossSchema.optional(),
   policyId: uuidV7Schema.optional(),
   extractionStatus: extractionStatusSchema.optional(),
@@ -414,3 +415,284 @@ export const patchClaimSchema = z
       data.description !== undefined,
     { message: 'At least one editable claim field must be provided' },
   );
+
+// -----------------------------------------------------------------------------
+// M4.1 Request Schemas (Ordered Approval Rules CRUD & Reorder)
+// -----------------------------------------------------------------------------
+
+const nonNegativeIntSchema = z.coerce
+  .number()
+  .int('Must be a whole number')
+  .min(0, 'Must be greater than or equal to 0');
+
+export const ruleConditionSchema = z
+  .object({
+    field: ruleFieldSchema,
+    operator: ruleOperatorSchema,
+    value: z.unknown(),
+  })
+  .transform((raw, ctx) => {
+    const { field, operator, value } = raw;
+
+    if (field === 'type_of_loss' || field === 'cover_type') {
+      if (operator === 'GREATER_THAN' || operator === 'LESS_THAN') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['operator'],
+          message: `Operator ${operator} is not valid for ${field}`,
+        });
+        return z.NEVER;
+      }
+
+      const enumSchema = field === 'type_of_loss' ? typeOfLossSchema : coverTypeSchema;
+
+      if (operator === 'IS_ONE_OF') {
+        const parsed = z.array(enumSchema).min(1, 'Provide at least one value').safeParse(value);
+        if (!parsed.success) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['value'],
+            message: parsed.error.issues[0]?.message ?? `Invalid ${field} values`,
+          });
+          return z.NEVER;
+        }
+        return { field, operator, value: Array.from(new Set(parsed.data)) };
+      }
+
+      const parsed = enumSchema.safeParse(value);
+      if (!parsed.success) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['value'],
+          message: `Invalid value for ${field}`,
+        });
+        return z.NEVER;
+      }
+      return { field, operator, value: parsed.data };
+    }
+
+    if (field === 'amount_claimed') {
+      if (operator === 'IS_ONE_OF') {
+        const parsed = z
+          .array(nonNegativeMoneySchema)
+          .min(1, 'Provide at least one amount')
+          .safeParse(value);
+        if (!parsed.success) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['value'],
+            message: parsed.error.issues[0]?.message ?? 'Invalid amount values',
+          });
+          return z.NEVER;
+        }
+        return { field, operator, value: Array.from(new Set(parsed.data)) };
+      }
+
+      const parsed = nonNegativeMoneySchema.safeParse(value);
+      if (!parsed.success) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['value'],
+          message: parsed.error.issues[0]?.message ?? 'Invalid non-negative money amount',
+        });
+        return z.NEVER;
+      }
+      return { field, operator, value: parsed.data };
+    }
+
+    // days_from_incident_to_receipt
+    if (operator === 'IS_ONE_OF') {
+      const parsed = z
+        .array(nonNegativeIntSchema)
+        .min(1, 'Provide at least one day value')
+        .safeParse(value);
+      if (!parsed.success) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['value'],
+          message: parsed.error.issues[0]?.message ?? 'Invalid day values',
+        });
+        return z.NEVER;
+      }
+      return { field, operator, value: Array.from(new Set(parsed.data)) };
+    }
+
+    const parsed = nonNegativeIntSchema.safeParse(value);
+    if (!parsed.success) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['value'],
+        message: parsed.error.issues[0]?.message ?? 'Must be a non-negative integer number of days',
+      });
+      return z.NEVER;
+    }
+    return { field, operator, value: parsed.data };
+  });
+
+const uniqueUuidArraySchema = z
+  .array(uuidV7Schema)
+  .transform((arr) => Array.from(new Set(arr)));
+
+export const approvalRuleFullConfigSchema = z
+  .object({
+    name: z.string().trim().min(1, 'Rule name is required').max(150),
+    priorityOrder: z.number().int().min(1).max(100000).optional(),
+    isActive: z.boolean().default(true),
+    combinator: ruleCombinatorSchema.default('AND'),
+    conditions: z
+      .array(ruleConditionSchema)
+      .min(1, 'At least one condition is required')
+      .max(20, 'At most 20 conditions are allowed'),
+    outcomeType: ruleOutcomeTypeSchema,
+    requiredApprovals: z.number().int().min(1).max(3).nullable().optional(),
+    approverGroupType: approverGroupTypeSchema.nullable().optional(),
+    approverUserIds: uniqueUuidArraySchema.nullable().optional(),
+    priorityLevel: claimPrioritySchema.nullable().optional(),
+    denyReason: z.string().trim().max(2000).nullable().optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (data.outcomeType === 'AUTO_DENY') {
+      if (!data.denyReason || data.denyReason.trim().length === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['denyReason'],
+          message: 'Deny reason is required for AUTO_DENY rules',
+        });
+      }
+      return;
+    }
+
+    // REQUIRE_APPROVAL
+    if (data.requiredApprovals === undefined || data.requiredApprovals === null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['requiredApprovals'],
+        message: 'requiredApprovals (1–3) is required for REQUIRE_APPROVAL rules',
+      });
+    }
+    if (!data.approverGroupType) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['approverGroupType'],
+        message: 'approverGroupType is required for REQUIRE_APPROVAL rules',
+      });
+    }
+    if (!data.priorityLevel) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['priorityLevel'],
+        message: 'priorityLevel is required for REQUIRE_APPROVAL rules',
+      });
+    }
+    if (data.approverGroupType === 'NAMED_USERS') {
+      const ids = data.approverUserIds ?? [];
+      if (ids.length === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['approverUserIds'],
+          message: 'At least one approver user must be selected for NAMED_USERS rules',
+        });
+      } else if (
+        data.requiredApprovals !== undefined &&
+        data.requiredApprovals !== null &&
+        ids.length < data.requiredApprovals
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['approverUserIds'],
+          message: `NAMED_USERS rules require at least ${data.requiredApprovals} distinct approver user(s)`,
+        });
+      }
+    }
+  });
+
+export const createApprovalRuleSchema = approvalRuleFullConfigSchema;
+
+export const updateApprovalRuleSchema = z
+  .object({
+    name: z.string().trim().min(1, 'Rule name is required').max(150).optional(),
+    priorityOrder: z.number().int().min(1).max(100000).optional(),
+    isActive: z.boolean().optional(),
+    combinator: ruleCombinatorSchema.optional(),
+    conditions: z
+      .array(ruleConditionSchema)
+      .min(1, 'At least one condition is required')
+      .max(20, 'At most 20 conditions are allowed')
+      .optional(),
+    outcomeType: ruleOutcomeTypeSchema.optional(),
+    requiredApprovals: z.number().int().min(1).max(3).nullable().optional(),
+    approverGroupType: approverGroupTypeSchema.nullable().optional(),
+    approverUserIds: uniqueUuidArraySchema.nullable().optional(),
+    priorityLevel: claimPrioritySchema.nullable().optional(),
+    denyReason: z.string().trim().max(2000).nullable().optional(),
+  })
+  .refine(
+    (data) =>
+      data.name !== undefined ||
+      data.priorityOrder !== undefined ||
+      data.isActive !== undefined ||
+      data.combinator !== undefined ||
+      data.conditions !== undefined ||
+      data.outcomeType !== undefined ||
+      data.requiredApprovals !== undefined ||
+      data.approverGroupType !== undefined ||
+      data.approverUserIds !== undefined ||
+      data.priorityLevel !== undefined ||
+      data.denyReason !== undefined,
+    { message: 'At least one field must be provided to update the approval rule' },
+  );
+
+export const reorderApprovalRulesSchema = z.object({
+  ruleIds: z
+    .array(uuidV7Schema)
+    .min(1, 'ruleIds must contain at least one rule ID')
+    .refine((ids) => new Set(ids).size === ids.length, {
+      message: 'ruleIds must not contain duplicates',
+    }),
+});
+
+// -----------------------------------------------------------------------------
+// M4.2 Request Schemas (7-State Workflow Transitions & Reassignment)
+// -----------------------------------------------------------------------------
+
+const expectedVersionField = z
+  .number()
+  .int('expectedVersion must be a positive integer')
+  .min(1, 'expectedVersion must be a positive integer');
+
+export const acknowledgeClaimSchema = z.object({
+  expectedVersion: expectedVersionField,
+});
+
+export const setSettlementSchema = z.object({
+  expectedVersion: expectedVersionField,
+  settlementAmount: nonNegativeMoneySchema,
+});
+
+export const approveClaimSchema = z.object({
+  expectedVersion: expectedVersionField,
+  comment: nullableTrimmedString(2000).optional(),
+});
+
+export const denyClaimSchema = z.object({
+  expectedVersion: expectedVersionField,
+  reason: z.string().trim().min(1, 'Denial reason is required').max(2000),
+});
+
+export const requestInfoSchema = z.object({
+  expectedVersion: expectedVersionField,
+  comment: z.string().trim().min(1, 'Information request comment is required').max(4000),
+});
+
+export const respondInfoSchema = z.object({
+  expectedVersion: expectedVersionField,
+  comment: z.string().trim().min(1, 'Response comment is required').max(4000),
+});
+
+export const reassignApproversSchema = z.object({
+  expectedVersion: expectedVersionField,
+  approverUserIds: z
+    .array(uuidV7Schema)
+    .min(1, 'At least one approver user must be selected')
+    .transform((arr) => Array.from(new Set(arr))),
+});

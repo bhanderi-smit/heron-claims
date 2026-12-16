@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { Link, useParams } from 'react-router';
 import { z } from 'zod';
+import { ClaimWorkflowBar } from '../components/ClaimWorkflowBar';
 import { useAuth } from '../context/AuthContext';
 import { ApiError, apiFetch, apiFetchBlob } from '../lib/api';
 import {
@@ -402,6 +403,26 @@ export function ClaimDetailPage() {
           </button>
         </div>
       )}
+
+      {/* Workflow Actions Bar, Approval Progress, Financials & Info-Request Thread */}
+      <ClaimWorkflowBar
+        claim={claim}
+        user={user}
+        currency={currency}
+        displayTz={displayTz}
+        hasUnsavedReviewEdits={isDirty || policyDirty}
+        onClaimUpdated={(updatedClaim) => {
+          setConflictClaim(null);
+          setSaveError(null);
+          queryClient.setQueryData(['claim', id], { claim: updatedClaim });
+          hydrateFormFromClaim(updatedClaim);
+          void queryClient.invalidateQueries({ queryKey: ['claims'] });
+        }}
+        onVersionConflict={(latestClaim, message) => {
+          setConflictClaim(latestClaim);
+          setSaveError(message);
+        }}
+      />
 
       {/* Main Two-Column Review Workspace */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">

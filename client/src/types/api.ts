@@ -19,6 +19,89 @@ export type TypeOfLoss =
   | 'OTHER';
 export type ApproverGroupType = 'ALL_ADJUSTERS' | 'ALL_ADMINS' | 'NAMED_USERS';
 export type ExtractedFieldSource = 'LABELLED' | 'UNLABELLED' | 'INFERRED' | 'FALLBACK' | 'MISSING';
+export type RuleCombinator = 'AND' | 'OR';
+export type RuleOutcomeType = 'REQUIRE_APPROVAL' | 'AUTO_DENY';
+export type RuleOperator =
+  | 'EQUALS'
+  | 'DOES_NOT_EQUAL'
+  | 'GREATER_THAN'
+  | 'LESS_THAN'
+  | 'IS_ONE_OF';
+export type RuleField =
+  | 'amount_claimed'
+  | 'type_of_loss'
+  | 'cover_type'
+  | 'days_from_incident_to_receipt';
+export type CommentType = 'INFO_REQUEST' | 'INFO_RESPONSE' | 'NOTE';
+
+export interface RuleCondition {
+  field: RuleField;
+  operator: RuleOperator;
+  value: string | number | string[] | number[];
+}
+
+export interface NamedApproverSummary {
+  id: string;
+  fullName: string;
+  email: string;
+  role: UserRole;
+  isActive: boolean;
+}
+
+export interface ApprovalRuleDto {
+  id: string;
+  organisationId: string;
+  name: string;
+  priorityOrder: number;
+  isActive: boolean;
+  combinator: RuleCombinator;
+  conditions: RuleCondition[];
+  outcomeType: RuleOutcomeType;
+  requiredApprovals: number | null;
+  approverGroupType: ApproverGroupType | null;
+  approverUserIds: string[] | null;
+  namedApprovers: NamedApproverSummary[];
+  priorityLevel: ClaimPriority | null;
+  denyReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ClaimApprovalDto {
+  id: string;
+  assessmentCycle: number;
+  approverUserId: string;
+  approverName: string;
+  approverEmail: string;
+  approverRole: UserRole;
+  settlementAmountSnapshot: string;
+  comment: string | null;
+  invalidatedAt: string | null;
+  invalidationReason: string | null;
+  isActive: boolean;
+  createdAt: string;
+}
+
+export interface ClaimAssignedApproverDto {
+  userId: string;
+  fullName: string;
+  email: string;
+  role: UserRole;
+  isActive: boolean;
+  isReassigned: boolean;
+  assignedByUserId: string | null;
+  createdAt: string;
+}
+
+export interface ClaimCommentDto {
+  id: string;
+  commentType: CommentType;
+  authorUserId: string;
+  authorName: string;
+  authorRole: UserRole;
+  body: string;
+  createdAt: string;
+}
 
 export interface UserDto {
   id: string;
@@ -120,6 +203,7 @@ export interface ClaimSummaryDto {
   isOverdue: boolean;
   acknowledgedAt: string | null;
   acknowledgedByUserId: string | null;
+  acknowledgedByUserName: string | null;
   sourcePdfFilename: string;
   sourcePdfSizeBytes: number;
   extractionStatus: ExtractionStatus;
@@ -143,6 +227,7 @@ export interface ClaimSummaryDto {
   approvedAt: string | null;
   deniedReason: string | null;
   deniedByUserId: string | null;
+  deniedByUserName: string | null;
   settledAt: string | null;
   version: number;
   createdByType: 'USER' | 'API_KEY';
@@ -154,9 +239,10 @@ export interface ClaimSummaryDto {
 export interface ClaimDetailDto extends ClaimSummaryDto {
   extractedText: string | null;
   history: ClaimAuditEntryDto[];
-  approvals: unknown[];
+  approvals: ClaimApprovalDto[];
+  assignedApprovers: ClaimAssignedApproverDto[];
   payments: unknown[];
-  comments: unknown[];
+  comments: ClaimCommentDto[];
   activeViewers: unknown[];
 }
 

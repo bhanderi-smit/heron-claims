@@ -1,3 +1,4 @@
+export * from './approvalRules.js';
 export * from './claimDto.js';
 export * from './claimReference.js';
 export * from './claimVisibility.js';

@@ -1,13 +1,13 @@
 # Project State — Heron Claims
 
-**Current Milestone**: `M3 (M3.1 + M3.2) — Approved by User (Ready for M4.1)`  
+**Current Milestone**: `M4.1 + M4.2 — Approved by User (Ready for M4.3)`  
 **Last Updated**: `2026-12-16`  
 **Repository Path**: `d:\Projects\heron-claims`  
-**Git Branch / Baseline Commit**: `main` (M0 + M1.1 + M1.2 + M2.1 + M2.2 + M3.1 + M3.2 verified)
+**Git Branch / Baseline Commit**: `main` (M0 + M1.1 + M1.2 + M2.1 + M2.2 + M3.1 + M3.2 + M4.1 + M4.2 approved & committed)
 
 ---
 
-## 1. Verified Repository Inventory (M0 + M1.1 + M1.2 + M2.1 + M2.2 + M3.1 + M3.2)
+## 1. Verified Repository Inventory (M0 + M1–M3 + M4.1–M4.2)
 
 All authoritative inputs remain completely untouched (`git diff docs/ASSIGNMENT.md samples/` clean):
 
@@ -22,6 +22,7 @@ All authoritative inputs remain completely untouched (`git diff docs/ASSIGNMENT.
 | M1.2 15-Table Schema & `server/src/domain/` | Implemented & Verified (`2026-12-16`) | `server/src/db/migrations/20261216000001_initial_schema.ts` (all 15 InnoDB `utf8mb4_unicode_ci` tables, `CHAR(36) ascii_general_ci` PKs/FKs, `claim_approvals.active_flag` virtual column + unique active index, all 13 `claims` 200k composite indexes), `server/src/domain/{uuid,money,enums,schemas,index}.ts`, and Vitest unit + real MySQL/Nginx integration tests (`14/14` passing in Docker `test-runner`). |
 | M2.1 + M2.2 Auth, Tenant Middleware, Org Settings, Users, Policies & DOB Privacy | Approved by User (`2026-12-16`) | `server/src/domain/{schemas,policyDto,cursor}.ts`, `server/src/api/{errors,app}.ts`, `server/src/api/auth/{password,jwt}.ts`, `server/src/api/middleware/auth.ts`, `server/src/api/services/audit.ts`, `server/src/api/routes/{auth,organisation,users,policies}.ts`, `server/src/cli/seed.ts` (idempotent 2 orgs / 6 users / 4 policies), `client/src/{types/api,lib/api,lib/timezones,context/AuthContext,components/AppShell,components/RouteGuards,pages/LoginPage,pages/OrgSettingsPage,pages/UsersPage,pages/PoliciesPage}.tsx`, and Vitest + Supertest + real MySQL/Nginx suite (`5` files, `27/27` tests passing in Docker `test-runner`). |
 | M3.1 + M3.2 Claim PDF Upload (`<=10MB`), SeaweedFS S3 Storage, Local `pdfjs-dist` Worker & Review/Policy-Link UI | Approved by User (`2026-12-16`) | `server/src/domain/{claimReference,claimVisibility,claimDto,pdfExtractor,schemas}.ts`, `server/src/infra/{s3,queues}.ts`, `server/src/api/middleware/upload.ts`, `server/src/api/routes/claims.ts`, `server/src/worker/{pdfExtractionWorker,index}.ts` (`pdfjs-dist@5.7.284` + `multer@2.5.0`), `client/src/{types/api,lib/api,lib/claims,components/ClaimUploadModal,pages/ClaimsListPage,pages/ClaimDetailPage,pages/LoginPage,components/RouteGuards,components/AppShell,router,App}.tsx`, and Vitest unit + real Docker/Nginx/SeaweedFS/BullMQ worker suite (`7` files, `38/38` tests passing in Docker `test-runner`). |
+| M4.1 + M4.2 Dynamic Ordered Approval Rules CRUD/Engine & 7-State Claim Workflow Transitions, Approver ≠ Acknowledger & Admin Reassignment | Approved by User (`2026-12-16`) | `server/src/domain/{approvalRules,claimDto,schemas,index}.ts`, `server/src/api/routes/{approvalRules,claims}.ts`, `server/src/api/app.ts`, `client/src/{types/api,lib/claims,components/ApprovalRuleModal,components/ClaimWorkflowBar,components/ReassignApproversModal,pages/ApprovalRulesPage,pages/ClaimDetailPage,pages/ClaimsListPage,components/AppShell,router,App}.tsx`, and Vitest unit + real Docker/MySQL/Nginx suite (`9` files, `50/50` tests passing in `3.35s` inside Docker `test-runner`). Zero new npm packages or DB migrations. |
 
 ---
 
@@ -77,7 +78,7 @@ Strictly excluded from Milestones `M1`–`M7` until all 16 mandatory requirement
 
 ## 5. Exact Next Allowed Action
 
-**`M3.1 + M3.2` is approved by the user (`2026-12-16`).**
-- Verified Docker stack: all 8 runtime services `Up (healthy)`; `server/` (`pdfjs-dist@5.7.284` + `multer@2.5.0`) & `client/` compiled cleanly inside `node:26-alpine`; `worker-1` `/health/ready` returned `200` (`mysql/redis/s3: ok`); SPA routes (`/`, `/claims`, `/claims/:id`) returned `200 text/html`; post-login/logout routing updated to always land cleanly on `/` across role switches; `git diff docs/ASSIGNMENT.md samples/` completely clean.
-- Verified automated tests: `docker compose --profile test run --rm --build test-runner` passed **7 test files, 38/38 tests** in `2.24s` (including all 3 real sample PDFs, FlateDecode/TJ/out-of-order coordinate synthetic PDFs, scanned `NO_EMBEDDED_TEXT`, corrupted PDF handling, SeaweedFS S3 upload/stream, live BullMQ worker extraction, `409 VERSION_CONFLICT`, `422 CLAIM_NOT_EDITABLE`, Handler DOB redaction, Adjuster visibility predicate, and cross-org `404`).
-- Next allowed action: open a fresh **`Normal`** chat and execute **Steps 1–3 only** for **`M4.1`** (or user-approved M4 milestone pair: Dynamic Approval Rules CRUD/Engine + 7-State Workflow Transitions + Business-Day Deadlines & Email Triggers), stopping at **Step 4** for explicit plan & dependency approval.
+**`M4.1 + M4.2` is approved by the user (`2026-12-16`).**
+- Verified Docker stack: `docker compose up -d --build` exited `0`; all 8 runtime services `Up (healthy)`; `server/` & `client/` compiled cleanly inside `node:26-alpine`; live Nginx routes (`/`, `/claims`, `/admin/approval-rules` -> `200 text/html`, `/health/ready` -> `200 application/json`) verified; `git diff docs/ASSIGNMENT.md samples/` completely clean.
+- Verified automated tests: `docker compose --profile test run --rm --build test-runner` passed **9 test files, 50/50 tests** in `3.35s` (including `tests/unit/approval-rules.test.ts` (5) covering all 5 operators, 4 fields, minor units, `org.timezone` calendar days, `null` incident date, `AND`/`OR`, first-match-wins, `AUTO_DENY`, and fallback; and `tests/integration/m4-rules-and-workflow.test.ts` (7) covering Admin CRUD/reorder/audit, cross-org `404`, `422 POLICY_REQUIRED`, default fallback, `AUTO_DENY`, dual approval + settlement reset + identical no-op + `excess_snapshot` + minor-unit `amount_payable`, strict `403 APPROVER_CANNOT_BE_ACKNOWLEDGER` even for `ADMIN` in `NAMED_USERS`, `request-info` -> `respond-info` cycle increment/re-evaluation, `deny`, Admin `reassign`, `409 VERSION_CONFLICT`, Adjuster visibility, `approverId` filter, and Handler DOB redaction).
+- Next allowed action: open a fresh chat and execute **Steps 1–3 only** for **`M4.3`** (Business-Day Acknowledgement Deadlines `E6`, 1-Min Overdue Worker & All 3 Mailpit Email Triggers), stopping at **Step 4** for explicit plan & dependency approval (`nodemailer`).

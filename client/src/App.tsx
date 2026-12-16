@@ -131,6 +131,16 @@ export function HomeView() {
         {user?.role === 'ADMIN' && (
           <>
             <Link
+              to="/admin/approval-rules"
+              className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs transition hover:border-slate-300"
+            >
+              <div className="text-sm font-semibold text-slate-900">Approval Rules</div>
+              <p className="mt-1 text-xs text-slate-600">
+                Define ordered routing conditions, approval thresholds, and auto-denial rules.
+              </p>
+            </Link>
+
+            <Link
               to="/admin/users"
               className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs transition hover:border-slate-300"
             >

@@ -6,6 +6,7 @@ import { ZodError } from 'zod';
 import { getEnv } from '../config/env.js';
 import { checkReadiness } from '../infra/health.js';
 import { AppError } from './errors.js';
+import { createApprovalRulesRouter } from './routes/approvalRules.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createClaimsRouter } from './routes/claims.js';
 import { createOrganisationRouter } from './routes/organisation.js';
@@ -70,6 +71,7 @@ export function createApp(): Express {
   app.use('/api/v1/organisation', createOrganisationRouter());
   app.use('/api/v1/users', createUsersRouter());
   app.use('/api/v1/policies', createPoliciesRouter());
+  app.use('/api/v1/approval-rules', createApprovalRulesRouter());
   app.use('/api/v1/claims', createClaimsRouter());
 
   app.use((_req: Request, res: Response) => {

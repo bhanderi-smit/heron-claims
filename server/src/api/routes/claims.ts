@@ -1,15 +1,36 @@
 import { Router, type Request, type Response } from 'express';
 import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise';
 import {
+  evaluateApprovalRules,
+  toEvaluableApprovalRule,
+  type ApprovalRuleRow,
+  type RuleEvaluationResult,
+} from '../../domain/approvalRules.js';
+import {
   toClaimDetailDto,
   toClaimSummaryDto,
+  type ClaimApprovalRow,
+  type ClaimAssignedApproverRow,
   type ClaimAuditRow,
+  type ClaimCommentRow,
   type ClaimDetailDto,
   type ClaimJoinedRow,
 } from '../../domain/claimDto.js';
 import { generateClaimReference } from '../../domain/claimReference.js';
 import { buildClaimVisibilityWhere, type ClaimVisibilityActor } from '../../domain/claimVisibility.js';
-import { listClaimsQuerySchema, patchClaimSchema } from '../../domain/schemas.js';
+import type { CoverType, DecisionType, UserRole } from '../../domain/enums.js';
+import { calculateAmountPayable, fromMinorUnits, toMinorUnits } from '../../domain/money.js';
+import {
+  acknowledgeClaimSchema,
+  approveClaimSchema,
+  denyClaimSchema,
+  listClaimsQuerySchema,
+  patchClaimSchema,
+  reassignApproversSchema,
+  requestInfoSchema,
+  respondInfoSchema,
+  setSettlementSchema,
+} from '../../domain/schemas.js';
 import { generateUuidV7 } from '../../domain/uuid.js';
 import { getDbPool } from '../../infra/db.js';
 import { enqueuePdfExtractionJob } from '../../infra/queues.js';
@@ -20,16 +41,48 @@ import {
   putObjectBuffer,
   sanitizePdfFilename,
 } from '../../infra/s3.js';
-import { badRequest, conflict, notFound, unprocessableEntity } from '../errors.js';
+import { badRequest, conflict, forbidden, notFound, unprocessableEntity } from '../errors.js';
 import { requireAuth, requireRoles } from '../middleware/auth.js';
 import { uploadClaimPdfSingle, validateUploadedPdf } from '../middleware/upload.js';
 import { writeAuditLog } from '../services/audit.js';
 
 type ClaimQueryRow = ClaimJoinedRow & RowDataPacket;
 type ClaimAuditQueryRow = ClaimAuditRow & RowDataPacket;
+type ClaimApprovalQueryRow = ClaimApprovalRow & RowDataPacket;
+type ClaimAssignedApproverQueryRow = ClaimAssignedApproverRow & RowDataPacket;
+type ClaimCommentQueryRow = ClaimCommentRow & RowDataPacket;
+type ApprovalRuleQueryRow = ApprovalRuleRow & RowDataPacket;
 
 interface IdRow extends RowDataPacket {
   id: string;
+}
+
+interface CountRow extends RowDataPacket {
+  cnt: number;
+}
+
+interface OrgTimezoneRow extends RowDataPacket {
+  timezone: string;
+}
+
+interface PolicyForWorkflowRow extends RowDataPacket {
+  id: string;
+  cover_type: CoverType;
+  excess_amount: string;
+}
+
+interface UserRoleActiveRow extends RowDataPacket {
+  id: string;
+  role: UserRole;
+  is_active: number | boolean;
+}
+
+interface ApproverUserIdRow extends RowDataPacket {
+  approver_user_id: string;
+}
+
+interface AssignedUserIdRow extends RowDataPacket {
+  user_id: string;
 }
 
 interface ClaimListCursorPayload {
@@ -53,11 +106,23 @@ const CLAIM_SELECT_COLUMNS = `
   c.approved_at, c.denied_reason, c.denied_by_user_id, c.settled_at,
   c.version, c.created_by_type, c.created_by_user_id, c.created_by_api_key_id,
   c.created_at, c.updated_at,
+  ack_u.full_name AS ack_user_name,
+  den_u.full_name AS denied_user_name,
   p.id AS p_id, p.organisation_id AS p_organisation_id,
   p.policy_number AS p_policy_number, p.policyholder_name AS p_policyholder_name,
   p.policyholder_dob AS p_policyholder_dob, p.cover_type AS p_cover_type,
   p.excess_amount AS p_excess_amount, p.created_by_user_id AS p_created_by_user_id,
   p.created_at AS p_created_at, p.updated_at AS p_updated_at
+`;
+
+const CLAIM_BASE_JOINS = `
+  FROM claims c
+  LEFT JOIN policies p
+    ON p.id = c.policy_id AND p.organisation_id = c.organisation_id
+  LEFT JOIN users ack_u
+    ON ack_u.id = c.acknowledged_by_user_id
+  LEFT JOIN users den_u
+    ON den_u.id = c.denied_by_user_id
 `;
 
 const EDITABLE_STATUSES = new Set(['REPORTED', 'INFORMATION_REQUESTED']);
@@ -115,9 +180,7 @@ async function fetchClaimDetailForActor(
 
   const [rows] = await executor.execute<ClaimQueryRow[]>(
     `SELECT ${CLAIM_SELECT_COLUMNS}
-     FROM claims c
-     LEFT JOIN policies p
-       ON p.id = c.policy_id AND p.organisation_id = c.organisation_id
+     ${CLAIM_BASE_JOINS}
      WHERE c.id = ? AND ${vis.sql}
      LIMIT 1`,
     [claimId, ...vis.params],
@@ -141,7 +204,220 @@ async function fetchClaimDetailForActor(
     [actor.organisationId, claimRow.id],
   );
 
-  return toClaimDetailDto(claimRow, actor.role, historyRows);
+  const [approvalRows] = await executor.execute<ClaimApprovalQueryRow[]>(
+    `SELECT
+       ca.id, ca.assessment_cycle, ca.approver_user_id,
+       u.full_name AS approver_name, u.email AS approver_email, u.role AS approver_role,
+       ca.settlement_amount_snapshot, ca.comment,
+       ca.invalidated_at, ca.invalidation_reason, ca.created_at
+     FROM claim_approvals ca
+     JOIN users u ON u.id = ca.approver_user_id
+     WHERE ca.organisation_id = ? AND ca.claim_id = ?
+     ORDER BY ca.assessment_cycle DESC, ca.created_at ASC, ca.id ASC`,
+    [actor.organisationId, claimRow.id],
+  );
+
+  const [assignedApproverRows] = await executor.execute<ClaimAssignedApproverQueryRow[]>(
+    `SELECT
+       caa.user_id, u.full_name, u.email, u.role, u.is_active,
+       caa.is_reassigned, caa.assigned_by_user_id, caa.created_at
+     FROM claim_approver_assignments caa
+     JOIN users u ON u.id = caa.user_id
+     WHERE caa.organisation_id = ? AND caa.claim_id = ? AND caa.assessment_cycle = ?
+     ORDER BY caa.created_at ASC, caa.id ASC`,
+    [actor.organisationId, claimRow.id, Number(claimRow.assessment_cycle)],
+  );
+
+  const [commentRows] = await executor.execute<ClaimCommentQueryRow[]>(
+    `SELECT
+       cc.id, cc.comment_type, cc.author_user_id,
+       u.full_name AS author_name, u.role AS author_role,
+       cc.body, cc.created_at
+     FROM claim_comments cc
+     JOIN users u ON u.id = cc.author_user_id
+     WHERE cc.organisation_id = ? AND cc.claim_id = ?
+     ORDER BY cc.created_at ASC, cc.id ASC`,
+    [actor.organisationId, claimRow.id],
+  );
+
+  return toClaimDetailDto(claimRow, actor.role, {
+    historyRows,
+    approvalRows,
+    assignedApproverRows,
+    commentRows,
+  });
+}
+
+async function lockClaimForWorkflow(
+  conn: PoolConnection,
+  pool: Pool,
+  claimId: string,
+  actor: ClaimVisibilityActor,
+  expectedVersion: number,
+): Promise<ClaimQueryRow> {
+  const vis = buildClaimVisibilityWhere(actor, 'c');
+
+  const [rows] = await conn.execute<ClaimQueryRow[]>(
+    `SELECT ${CLAIM_SELECT_COLUMNS}
+     ${CLAIM_BASE_JOINS}
+     WHERE c.id = ? AND ${vis.sql}
+     LIMIT 1
+     FOR UPDATE OF c`,
+    [claimId, ...vis.params],
+  );
+
+  const current = rows[0];
+  if (!current) {
+    throw notFound('CLAIM_NOT_FOUND', 'Claim not found');
+  }
+
+  if (Number(current.version) !== expectedVersion) {
+    await conn.rollback();
+    const latest = await fetchClaimDetailForActor(pool, claimId, actor);
+    throw conflict(
+      'VERSION_CONFLICT',
+      'Claim was modified by another user. Reload the latest version and try again.',
+      { currentClaim: latest },
+    );
+  }
+
+  return current;
+}
+
+async function isActorInApproverGroup(
+  conn: PoolConnection,
+  claim: ClaimQueryRow,
+  actor: ClaimVisibilityActor,
+): Promise<boolean> {
+  if (actor.role !== 'ADJUSTER' && actor.role !== 'ADMIN') {
+    return false;
+  }
+
+  if (claim.approver_group_type === 'ALL_ADJUSTERS') {
+    return actor.role === 'ADJUSTER';
+  }
+
+  if (claim.approver_group_type === 'ALL_ADMINS') {
+    return actor.role === 'ADMIN';
+  }
+
+  if (claim.approver_group_type === 'NAMED_USERS') {
+    const [rows] = await conn.execute<IdRow[]>(
+      `SELECT id
+       FROM claim_approver_assignments
+       WHERE organisation_id = ?
+         AND claim_id = ?
+         AND assessment_cycle = ?
+         AND user_id = ?
+       LIMIT 1`,
+      [actor.organisationId, claim.id, Number(claim.assessment_cycle), actor.userId],
+    );
+    return rows.length > 0;
+  }
+
+  return false;
+}
+
+async function upsertDeciderHistory(
+  conn: PoolConnection,
+  organisationId: string,
+  claimId: string,
+  userId: string,
+  decision: DecisionType,
+  now: Date,
+): Promise<void> {
+  await conn.execute(
+    `INSERT INTO claim_decider_history (
+       claim_id, organisation_id, user_id, last_decision, decided_at
+     ) VALUES (?, ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE
+       last_decision = VALUES(last_decision),
+       decided_at = VALUES(decided_at)`,
+    [claimId, organisationId, userId, decision, now],
+  );
+}
+
+async function evaluateOrgRulesForClaim(
+  conn: PoolConnection,
+  organisationId: string,
+  claim: ClaimQueryRow,
+  policyCoverType: CoverType,
+): Promise<RuleEvaluationResult> {
+  const [orgRows] = await conn.execute<OrgTimezoneRow[]>(
+    `SELECT timezone FROM organisations WHERE id = ? LIMIT 1`,
+    [organisationId],
+  );
+  const orgTimezone = orgRows[0]?.timezone ?? 'Europe/London';
+
+  const [ruleRows] = await conn.execute<ApprovalRuleQueryRow[]>(
+    `SELECT
+       id, organisation_id, name, priority_order, is_active, combinator,
+       conditions_json, outcome_type, required_approvals, approver_group_type,
+       approver_user_ids_json, priority_level, deny_reason, created_at, updated_at
+     FROM approval_rules
+     WHERE organisation_id = ? AND is_active = 1
+     ORDER BY priority_order ASC, id ASC`,
+    [organisationId],
+  );
+
+  const receivedAt =
+    claim.received_at instanceof Date ? claim.received_at : new Date(claim.received_at);
+
+  return evaluateApprovalRules(ruleRows.map(toEvaluableApprovalRule), {
+    amountClaimed: claim.amount_claimed,
+    typeOfLoss: claim.type_of_loss,
+    coverType: policyCoverType,
+    receivedAt,
+    incidentDate: normalizeDateOnly(claim.incident_date),
+    orgTimezone,
+  });
+}
+
+async function insertNamedApproverAssignments(
+  conn: PoolConnection,
+  organisationId: string,
+  claimId: string,
+  assessmentCycle: number,
+  candidateUserIds: string[],
+  isReassigned: boolean,
+  assignedByUserId: string | null,
+  now: Date,
+): Promise<string[]> {
+  if (candidateUserIds.length === 0) {
+    return [];
+  }
+  const uniqueIds = Array.from(new Set(candidateUserIds));
+  const placeholders = uniqueIds.map(() => '?').join(', ');
+  const [activeUsers] = await conn.execute<IdRow[]>(
+    `SELECT id
+     FROM users
+     WHERE organisation_id = ?
+       AND id IN (${placeholders})
+       AND is_active = 1
+       AND role IN ('ADJUSTER', 'ADMIN')`,
+    [organisationId, ...uniqueIds],
+  );
+
+  const validIds = activeUsers.map((u) => u.id);
+  for (const uid of validIds) {
+    await conn.execute(
+      `INSERT INTO claim_approver_assignments (
+         id, organisation_id, claim_id, assessment_cycle, user_id,
+         is_reassigned, assigned_by_user_id, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        generateUuidV7(),
+        organisationId,
+        claimId,
+        assessmentCycle,
+        uid,
+        isReassigned ? 1 : 0,
+        assignedByUserId,
+        now,
+      ],
+    );
+  }
+  return validIds;
 }
 
 export function createClaimsRouter(): Router {
@@ -271,9 +547,7 @@ export function createClaimsRouter(): Router {
 
       const [rows] = await pool.execute<ClaimQueryRow[]>(
         `SELECT ${CLAIM_SELECT_COLUMNS}
-         FROM claims c
-         LEFT JOIN policies p
-           ON p.id = c.policy_id AND p.organisation_id = c.organisation_id
+         ${CLAIM_BASE_JOINS}
          WHERE c.id = ? AND c.organisation_id = ?
          LIMIT 1`,
         [claimId, auth.organisationId],
@@ -299,6 +573,43 @@ export function createClaimsRouter(): Router {
     if (query.status !== undefined) {
       conditions.push('c.status = ?');
       params.push(query.status);
+    }
+
+    if (query.approverId !== undefined) {
+      const [targetUserRows] = await pool.execute<UserRoleActiveRow[]>(
+        `SELECT id, role, is_active
+         FROM users
+         WHERE id = ? AND organisation_id = ?
+         LIMIT 1`,
+        [query.approverId, auth.organisationId],
+      );
+      const targetUser = targetUserRows[0];
+      if (
+        !targetUser ||
+        !Boolean(targetUser.is_active) ||
+        (targetUser.role !== 'ADJUSTER' && targetUser.role !== 'ADMIN')
+      ) {
+        res.status(200).json({ data: [], nextCursor: null, hasMore: false });
+        return;
+      }
+
+      conditions.push(`(
+        c.status = 'IN_ASSESSMENT'
+        AND c.acknowledged_by_user_id IS NOT NULL
+        AND c.acknowledged_by_user_id <> ?
+        AND (
+          EXISTS (
+            SELECT 1
+            FROM claim_approver_assignments caa_f
+            WHERE caa_f.claim_id = c.id
+              AND caa_f.assessment_cycle = c.assessment_cycle
+              AND caa_f.user_id = ?
+          )
+          OR (c.approver_group_type = 'ALL_ADJUSTERS' AND ? = 'ADJUSTER')
+          OR (c.approver_group_type = 'ALL_ADMINS' AND ? = 'ADMIN')
+        )
+      )`);
+      params.push(targetUser.id, targetUser.id, targetUser.role, targetUser.role);
     }
 
     if (query.typeOfLoss !== undefined) {
@@ -373,9 +684,7 @@ export function createClaimsRouter(): Router {
     const fetchLimit = query.limit + 1;
     const [rows] = await pool.execute<ClaimQueryRow[]>(
       `SELECT ${CLAIM_SELECT_COLUMNS}
-       FROM claims c
-       LEFT JOIN policies p
-         ON p.id = c.policy_id AND p.organisation_id = c.organisation_id
+       ${CLAIM_BASE_JOINS}
        WHERE ${conditions.join(' AND ')}
        ORDER BY ${orderBySql}
        LIMIT ${fetchLimit}`,
@@ -498,12 +807,10 @@ export function createClaimsRouter(): Router {
       // Lock claim row inside tenant scope (cross-org -> 404)
       const [rows] = await conn.execute<ClaimQueryRow[]>(
         `SELECT ${CLAIM_SELECT_COLUMNS}
-         FROM claims c
-         LEFT JOIN policies p
-           ON p.id = c.policy_id AND p.organisation_id = c.organisation_id
+         ${CLAIM_BASE_JOINS}
          WHERE c.id = ? AND c.organisation_id = ?
          LIMIT 1
-         FOR UPDATE`,
+         FOR UPDATE OF c`,
         [claimId, auth.organisationId],
       );
 
@@ -649,6 +956,1118 @@ export function createClaimsRouter(): Router {
       conn.release();
     }
   });
+
+  // ===========================================================================
+  // M4.2 — 7-State Workflow Transitions & Admin Reassignment
+  // ===========================================================================
+
+  // POST /api/v1/claims/:id/acknowledge (HANDLER / ADMIN, REPORTED only, requires linked policy)
+  router.post(
+    '/:id/acknowledge',
+    requireRoles('HANDLER', 'ADMIN'),
+    async (req: Request, res: Response) => {
+      const auth = req.auth!;
+      const claimId = String(req.params.id ?? '');
+      const input = acknowledgeClaimSchema.parse(req.body);
+      const pool = getDbPool();
+      const conn = await pool.getConnection();
+
+      try {
+        await conn.beginTransaction();
+
+        const current = await lockClaimForWorkflow(conn, pool, claimId, auth, input.expectedVersion);
+
+        if (current.status !== 'REPORTED') {
+          throw unprocessableEntity(
+            'INVALID_STATUS_TRANSITION',
+            `Claim can only be acknowledged while in REPORTED state (current: ${current.status})`,
+          );
+        }
+
+        if (!current.policy_id) {
+          throw unprocessableEntity(
+            'POLICY_REQUIRED',
+            'A policy must be linked before acknowledging this claim',
+          );
+        }
+
+        const [policyRows] = await conn.execute<PolicyForWorkflowRow[]>(
+          `SELECT id, cover_type, excess_amount
+           FROM policies
+           WHERE id = ? AND organisation_id = ?
+           LIMIT 1`,
+          [current.policy_id, auth.organisationId],
+        );
+        const linkedPolicy = policyRows[0];
+        if (!linkedPolicy) {
+          throw unprocessableEntity(
+            'POLICY_REQUIRED',
+            'Linked policy could not be found in this organisation',
+          );
+        }
+
+        const evaluation = await evaluateOrgRulesForClaim(
+          conn,
+          auth.organisationId,
+          current,
+          linkedPolicy.cover_type,
+        );
+
+        const now = new Date();
+
+        if (evaluation.outcomeType === 'AUTO_DENY') {
+          const [updateRes] = await conn.execute(
+            `UPDATE claims
+             SET status = 'DENIED',
+                 acknowledged_at = ?,
+                 acknowledged_by_user_id = ?,
+                 matched_rule_id = ?,
+                 matched_rule_name_snapshot = ?,
+                 required_approvals_count = 0,
+                 approver_group_type = NULL,
+                 priority = NULL,
+                 denied_reason = ?,
+                 denied_by_user_id = NULL,
+                 version = version + 1,
+                 updated_at = ?
+             WHERE id = ? AND organisation_id = ? AND version = ?`,
+            [
+              now,
+              auth.userId,
+              evaluation.matchedRuleId,
+              evaluation.matchedRuleNameSnapshot,
+              evaluation.denyReason,
+              now,
+              current.id,
+              auth.organisationId,
+              input.expectedVersion,
+            ],
+          );
+
+          if (((updateRes as { affectedRows?: number }).affectedRows ?? 0) === 0) {
+            await conn.rollback();
+            const latest = await fetchClaimDetailForActor(pool, claimId, auth);
+            throw conflict('VERSION_CONFLICT', 'Claim was modified by another user.', {
+              currentClaim: latest,
+            });
+          }
+
+          await writeAuditLog(conn, {
+            organisationId: auth.organisationId,
+            entityType: 'CLAIM',
+            entityId: current.id,
+            action: 'CLAIM_ACKNOWLEDGED_AUTO_DENIED',
+            actorType: 'USER',
+            actorUserId: auth.userId,
+            changes: {
+              before: { status: current.status },
+              after: {
+                status: 'DENIED',
+                matchedRuleId: evaluation.matchedRuleId,
+                matchedRuleNameSnapshot: evaluation.matchedRuleNameSnapshot,
+                deniedReason: evaluation.denyReason,
+              },
+            },
+          });
+        } else {
+          const nextCycle = 1;
+          const [updateRes] = await conn.execute(
+            `UPDATE claims
+             SET status = 'IN_ASSESSMENT',
+                 acknowledged_at = ?,
+                 acknowledged_by_user_id = ?,
+                 matched_rule_id = ?,
+                 matched_rule_name_snapshot = ?,
+                 required_approvals_count = ?,
+                 approver_group_type = ?,
+                 priority = ?,
+                 assessment_cycle = ?,
+                 version = version + 1,
+                 updated_at = ?
+             WHERE id = ? AND organisation_id = ? AND version = ?`,
+            [
+              now,
+              auth.userId,
+              evaluation.matchedRuleId,
+              evaluation.matchedRuleNameSnapshot,
+              evaluation.requiredApprovalsCount,
+              evaluation.approverGroupType,
+              evaluation.priority,
+              nextCycle,
+              now,
+              current.id,
+              auth.organisationId,
+              input.expectedVersion,
+            ],
+          );
+
+          if (((updateRes as { affectedRows?: number }).affectedRows ?? 0) === 0) {
+            await conn.rollback();
+            const latest = await fetchClaimDetailForActor(pool, claimId, auth);
+            throw conflict('VERSION_CONFLICT', 'Claim was modified by another user.', {
+              currentClaim: latest,
+            });
+          }
+
+          const assignedIds =
+            evaluation.approverGroupType === 'NAMED_USERS'
+              ? await insertNamedApproverAssignments(
+                  conn,
+                  auth.organisationId,
+                  current.id,
+                  nextCycle,
+                  evaluation.approverUserIds,
+                  false,
+                  null,
+                  now,
+                )
+              : [];
+
+          await writeAuditLog(conn, {
+            organisationId: auth.organisationId,
+            entityType: 'CLAIM',
+            entityId: current.id,
+            action: 'CLAIM_ACKNOWLEDGED',
+            actorType: 'USER',
+            actorUserId: auth.userId,
+            changes: {
+              before: { status: current.status },
+              after: {
+                status: 'IN_ASSESSMENT',
+                assessmentCycle: nextCycle,
+                matchedRuleId: evaluation.matchedRuleId,
+                matchedRuleNameSnapshot: evaluation.matchedRuleNameSnapshot,
+                requiredApprovalsCount: evaluation.requiredApprovalsCount,
+                approverGroupType: evaluation.approverGroupType,
+                priority: evaluation.priority,
+                assignedApproverUserIds: assignedIds,
+              },
+            },
+          });
+        }
+
+        const updatedDetail = await fetchClaimDetailForActor(conn, current.id, auth);
+        await conn.commit();
+
+        res.status(200).json({ claim: updatedDetail });
+      } catch (err) {
+        await conn.rollback();
+        throw err;
+      } finally {
+        conn.release();
+      }
+    },
+  );
+
+  // POST /api/v1/claims/:id/settlement (Eligible approver-group member while IN_ASSESSMENT)
+  router.post(
+    '/:id/settlement',
+    requireRoles('ADJUSTER', 'ADMIN'),
+    async (req: Request, res: Response) => {
+      const auth = req.auth!;
+      const claimId = String(req.params.id ?? '');
+      const input = setSettlementSchema.parse(req.body);
+      const pool = getDbPool();
+      const conn = await pool.getConnection();
+
+      try {
+        await conn.beginTransaction();
+
+        const current = await lockClaimForWorkflow(conn, pool, claimId, auth, input.expectedVersion);
+
+        if (current.status !== 'IN_ASSESSMENT') {
+          throw unprocessableEntity(
+            'INVALID_STATUS_TRANSITION',
+            `Settlement amount can only be set while in IN_ASSESSMENT state (current: ${current.status})`,
+          );
+        }
+
+        const eligible = await isActorInApproverGroup(conn, current, auth);
+        if (!eligible) {
+          throw forbidden(
+            'NOT_ELIGIBLE_APPROVER',
+            'You are not in the assigned approver group for this claim',
+          );
+        }
+
+        const newMinor = toMinorUnits(input.settlementAmount);
+        const currentMinor =
+          current.settlement_amount !== null ? toMinorUnits(current.settlement_amount) : null;
+
+        // E3: Re-submitting identical settlementAmount is a no-op (no approval invalidation)
+        if (currentMinor !== null && currentMinor === newMinor) {
+          const detail = await fetchClaimDetailForActor(conn, current.id, auth);
+          await conn.commit();
+          res.status(200).json({ claim: detail, invalidatedApprovalsCount: 0 });
+          return;
+        }
+
+        const now = new Date();
+        const cycle = Number(current.assessment_cycle);
+
+        const [invRes] = await conn.execute(
+          `UPDATE claim_approvals
+           SET invalidated_at = ?, invalidation_reason = 'SETTLEMENT_AMOUNT_CHANGED'
+           WHERE claim_id = ?
+             AND organisation_id = ?
+             AND assessment_cycle = ?
+             AND invalidated_at IS NULL`,
+          [now, current.id, auth.organisationId, cycle],
+        );
+        const invalidatedApprovalsCount =
+          (invRes as { affectedRows?: number }).affectedRows ?? 0;
+
+        const [updateRes] = await conn.execute(
+          `UPDATE claims
+           SET settlement_amount = ?,
+               version = version + 1,
+               updated_at = ?
+           WHERE id = ? AND organisation_id = ? AND version = ?`,
+          [input.settlementAmount, now, current.id, auth.organisationId, input.expectedVersion],
+        );
+
+        if (((updateRes as { affectedRows?: number }).affectedRows ?? 0) === 0) {
+          await conn.rollback();
+          const latest = await fetchClaimDetailForActor(pool, claimId, auth);
+          throw conflict('VERSION_CONFLICT', 'Claim was modified by another user.', {
+            currentClaim: latest,
+          });
+        }
+
+        await writeAuditLog(conn, {
+          organisationId: auth.organisationId,
+          entityType: 'CLAIM',
+          entityId: current.id,
+          action: 'CLAIM_SETTLEMENT_UPDATED',
+          actorType: 'USER',
+          actorUserId: auth.userId,
+          changes: {
+            before: { settlementAmount: current.settlement_amount },
+            after: {
+              settlementAmount: input.settlementAmount,
+              invalidatedApprovalsCount,
+              assessmentCycle: cycle,
+            },
+          },
+        });
+
+        const updatedDetail = await fetchClaimDetailForActor(conn, current.id, auth);
+        await conn.commit();
+
+        res.status(200).json({ claim: updatedDetail, invalidatedApprovalsCount });
+      } catch (err) {
+        await conn.rollback();
+        throw err;
+      } finally {
+        conn.release();
+      }
+    },
+  );
+
+  // POST /api/v1/claims/:id/approve (Eligible approver-group member, strictly != acknowledger)
+  router.post(
+    '/:id/approve',
+    requireRoles('ADJUSTER', 'ADMIN'),
+    async (req: Request, res: Response) => {
+      const auth = req.auth!;
+      const claimId = String(req.params.id ?? '');
+      const input = approveClaimSchema.parse(req.body);
+      const pool = getDbPool();
+      const conn = await pool.getConnection();
+
+      try {
+        await conn.beginTransaction();
+
+        const current = await lockClaimForWorkflow(conn, pool, claimId, auth, input.expectedVersion);
+
+        if (current.status !== 'IN_ASSESSMENT') {
+          throw unprocessableEntity(
+            'INVALID_STATUS_TRANSITION',
+            `Claim can only be approved while in IN_ASSESSMENT state (current: ${current.status})`,
+          );
+        }
+
+        // E4: Strict Approver != Acknowledger invariant (even for ADMIN & NAMED_USERS)
+        if (current.acknowledged_by_user_id && auth.userId === current.acknowledged_by_user_id) {
+          throw forbidden(
+            'APPROVER_CANNOT_BE_ACKNOWLEDGER',
+            'The user who acknowledged a claim cannot approve it',
+          );
+        }
+
+        const eligible = await isActorInApproverGroup(conn, current, auth);
+        if (!eligible) {
+          throw forbidden(
+            'NOT_ELIGIBLE_APPROVER',
+            'You are not in the assigned approver group for this claim',
+          );
+        }
+
+        // E3: Settlement amount must be set before approving
+        if (current.settlement_amount === null) {
+          throw unprocessableEntity(
+            'SETTLEMENT_AMOUNT_REQUIRED',
+            'Settlement amount must be set before approving this claim',
+          );
+        }
+
+        const cycle = Number(current.assessment_cycle);
+
+        // Block duplicate active approval by same user in current assessment cycle
+        const [existingApprovals] = await conn.execute<IdRow[]>(
+          `SELECT id
+           FROM claim_approvals
+           WHERE claim_id = ?
+             AND organisation_id = ?
+             AND assessment_cycle = ?
+             AND approver_user_id = ?
+             AND invalidated_at IS NULL
+           LIMIT 1`,
+          [current.id, auth.organisationId, cycle, auth.userId],
+        );
+
+        if (existingApprovals[0]) {
+          throw conflict(
+            'ALREADY_APPROVED_IN_CYCLE',
+            'You have already approved this claim in the current assessment cycle',
+          );
+        }
+
+        const now = new Date();
+        const approvalId = generateUuidV7();
+
+        try {
+          await conn.execute(
+            `INSERT INTO claim_approvals (
+               id, organisation_id, claim_id, assessment_cycle, approver_user_id,
+               settlement_amount_snapshot, comment, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              approvalId,
+              auth.organisationId,
+              current.id,
+              cycle,
+              auth.userId,
+              current.settlement_amount,
+              input.comment ?? null,
+              now,
+            ],
+          );
+        } catch (err: unknown) {
+          if ((err as { code?: string }).code === 'ER_DUP_ENTRY') {
+            throw conflict(
+              'ALREADY_APPROVED_IN_CYCLE',
+              'You have already approved this claim in the current assessment cycle',
+            );
+          }
+          throw err;
+        }
+
+        await upsertDeciderHistory(conn, auth.organisationId, current.id, auth.userId, 'APPROVED', now);
+
+        const [countRows] = await conn.execute<CountRow[]>(
+          `SELECT COUNT(*) AS cnt
+           FROM claim_approvals
+           WHERE claim_id = ?
+             AND organisation_id = ?
+             AND assessment_cycle = ?
+             AND invalidated_at IS NULL`,
+          [current.id, auth.organisationId, cycle],
+        );
+
+        const activeApprovalCount = Number(countRows[0]?.cnt ?? 0);
+        const requiredCount = Math.max(1, Number(current.required_approvals_count));
+
+        if (activeApprovalCount >= requiredCount) {
+          // E2 & E3: Snapshot linked policy excess_amount at approval time & compute minor-unit payable
+          const [policyRows] = await conn.execute<PolicyForWorkflowRow[]>(
+            `SELECT id, cover_type, excess_amount
+             FROM policies
+             WHERE id = ? AND organisation_id = ?
+             LIMIT 1`,
+            [current.policy_id, auth.organisationId],
+          );
+          const linkedPolicy = policyRows[0];
+          if (!linkedPolicy) {
+            throw unprocessableEntity(
+              'POLICY_REQUIRED',
+              'Linked policy could not be found in this organisation',
+            );
+          }
+
+          const settlementMinor = toMinorUnits(current.settlement_amount);
+          const excessMinor = toMinorUnits(linkedPolicy.excess_amount);
+          const payableMinor = calculateAmountPayable(settlementMinor, excessMinor);
+
+          const excessSnapshot = fromMinorUnits(excessMinor);
+          const amountPayable = fromMinorUnits(payableMinor);
+
+          const [updateRes] = await conn.execute(
+            `UPDATE claims
+             SET status = 'APPROVED',
+                 excess_snapshot = ?,
+                 amount_payable = ?,
+                 approved_at = ?,
+                 version = version + 1,
+                 updated_at = ?
+             WHERE id = ? AND organisation_id = ? AND version = ?`,
+            [
+              excessSnapshot,
+              amountPayable,
+              now,
+              now,
+              current.id,
+              auth.organisationId,
+              input.expectedVersion,
+            ],
+          );
+
+          if (((updateRes as { affectedRows?: number }).affectedRows ?? 0) === 0) {
+            await conn.rollback();
+            const latest = await fetchClaimDetailForActor(pool, claimId, auth);
+            throw conflict('VERSION_CONFLICT', 'Claim was modified by another user.', {
+              currentClaim: latest,
+            });
+          }
+
+          await writeAuditLog(conn, {
+            organisationId: auth.organisationId,
+            entityType: 'CLAIM',
+            entityId: current.id,
+            action: 'CLAIM_APPROVED',
+            actorType: 'USER',
+            actorUserId: auth.userId,
+            changes: {
+              before: { status: current.status },
+              after: {
+                status: 'APPROVED',
+                assessmentCycle: cycle,
+                approvalCount: activeApprovalCount,
+                requiredApprovalsCount: requiredCount,
+                settlementAmount: current.settlement_amount,
+                excessSnapshot,
+                amountPayable,
+                comment: input.comment ?? null,
+              },
+            },
+          });
+        } else {
+          const [updateRes] = await conn.execute(
+            `UPDATE claims
+             SET version = version + 1,
+                 updated_at = ?
+             WHERE id = ? AND organisation_id = ? AND version = ?`,
+            [now, current.id, auth.organisationId, input.expectedVersion],
+          );
+
+          if (((updateRes as { affectedRows?: number }).affectedRows ?? 0) === 0) {
+            await conn.rollback();
+            const latest = await fetchClaimDetailForActor(pool, claimId, auth);
+            throw conflict('VERSION_CONFLICT', 'Claim was modified by another user.', {
+              currentClaim: latest,
+            });
+          }
+
+          await writeAuditLog(conn, {
+            organisationId: auth.organisationId,
+            entityType: 'CLAIM',
+            entityId: current.id,
+            action: 'CLAIM_APPROVAL_RECORDED',
+            actorType: 'USER',
+            actorUserId: auth.userId,
+            changes: {
+              before: { approvalCount: activeApprovalCount - 1 },
+              after: {
+                approvalCount: activeApprovalCount,
+                requiredApprovalsCount: requiredCount,
+                assessmentCycle: cycle,
+                settlementAmount: current.settlement_amount,
+                comment: input.comment ?? null,
+              },
+            },
+          });
+        }
+
+        const updatedDetail = await fetchClaimDetailForActor(conn, current.id, auth);
+        await conn.commit();
+
+        res.status(200).json({ claim: updatedDetail });
+      } catch (err) {
+        await conn.rollback();
+        throw err;
+      } finally {
+        conn.release();
+      }
+    },
+  );
+
+  // POST /api/v1/claims/:id/deny (Eligible approver-group member while IN_ASSESSMENT -> final DENIED)
+  router.post(
+    '/:id/deny',
+    requireRoles('ADJUSTER', 'ADMIN'),
+    async (req: Request, res: Response) => {
+      const auth = req.auth!;
+      const claimId = String(req.params.id ?? '');
+      const input = denyClaimSchema.parse(req.body);
+      const pool = getDbPool();
+      const conn = await pool.getConnection();
+
+      try {
+        await conn.beginTransaction();
+
+        const current = await lockClaimForWorkflow(conn, pool, claimId, auth, input.expectedVersion);
+
+        if (current.status !== 'IN_ASSESSMENT') {
+          throw unprocessableEntity(
+            'INVALID_STATUS_TRANSITION',
+            `Claim can only be denied while in IN_ASSESSMENT state (current: ${current.status})`,
+          );
+        }
+
+        const eligible = await isActorInApproverGroup(conn, current, auth);
+        if (!eligible) {
+          throw forbidden(
+            'NOT_ELIGIBLE_APPROVER',
+            'You are not in the assigned approver group for this claim',
+          );
+        }
+
+        const now = new Date();
+        const [updateRes] = await conn.execute(
+          `UPDATE claims
+           SET status = 'DENIED',
+               denied_reason = ?,
+               denied_by_user_id = ?,
+               version = version + 1,
+               updated_at = ?
+           WHERE id = ? AND organisation_id = ? AND version = ?`,
+          [input.reason, auth.userId, now, current.id, auth.organisationId, input.expectedVersion],
+        );
+
+        if (((updateRes as { affectedRows?: number }).affectedRows ?? 0) === 0) {
+          await conn.rollback();
+          const latest = await fetchClaimDetailForActor(pool, claimId, auth);
+          throw conflict('VERSION_CONFLICT', 'Claim was modified by another user.', {
+            currentClaim: latest,
+          });
+        }
+
+        await upsertDeciderHistory(conn, auth.organisationId, current.id, auth.userId, 'DENIED', now);
+
+        await writeAuditLog(conn, {
+          organisationId: auth.organisationId,
+          entityType: 'CLAIM',
+          entityId: current.id,
+          action: 'CLAIM_DENIED',
+          actorType: 'USER',
+          actorUserId: auth.userId,
+          changes: {
+            before: { status: current.status },
+            after: {
+              status: 'DENIED',
+              deniedReason: input.reason,
+              deniedByUserId: auth.userId,
+            },
+          },
+        });
+
+        const updatedDetail = await fetchClaimDetailForActor(conn, current.id, auth);
+        await conn.commit();
+
+        res.status(200).json({ claim: updatedDetail });
+      } catch (err) {
+        await conn.rollback();
+        throw err;
+      } finally {
+        conn.release();
+      }
+    },
+  );
+
+  // POST /api/v1/claims/:id/request-info (Eligible approver-group member while IN_ASSESSMENT -> INFORMATION_REQUESTED)
+  router.post(
+    '/:id/request-info',
+    requireRoles('ADJUSTER', 'ADMIN'),
+    async (req: Request, res: Response) => {
+      const auth = req.auth!;
+      const claimId = String(req.params.id ?? '');
+      const input = requestInfoSchema.parse(req.body);
+      const pool = getDbPool();
+      const conn = await pool.getConnection();
+
+      try {
+        await conn.beginTransaction();
+
+        const current = await lockClaimForWorkflow(conn, pool, claimId, auth, input.expectedVersion);
+
+        if (current.status !== 'IN_ASSESSMENT') {
+          throw unprocessableEntity(
+            'INVALID_STATUS_TRANSITION',
+            `Information can only be requested while in IN_ASSESSMENT state (current: ${current.status})`,
+          );
+        }
+
+        const eligible = await isActorInApproverGroup(conn, current, auth);
+        if (!eligible) {
+          throw forbidden(
+            'NOT_ELIGIBLE_APPROVER',
+            'You are not in the assigned approver group for this claim',
+          );
+        }
+
+        const now = new Date();
+        const commentId = generateUuidV7();
+
+        await conn.execute(
+          `INSERT INTO claim_comments (
+             id, organisation_id, claim_id, author_user_id, comment_type, body, created_at
+           ) VALUES (?, ?, ?, ?, 'INFO_REQUEST', ?, ?)`,
+          [commentId, auth.organisationId, current.id, auth.userId, input.comment, now],
+        );
+
+        await upsertDeciderHistory(
+          conn,
+          auth.organisationId,
+          current.id,
+          auth.userId,
+          'INFO_REQUESTED',
+          now,
+        );
+
+        const [updateRes] = await conn.execute(
+          `UPDATE claims
+           SET status = 'INFORMATION_REQUESTED',
+               version = version + 1,
+               updated_at = ?
+           WHERE id = ? AND organisation_id = ? AND version = ?`,
+          [now, current.id, auth.organisationId, input.expectedVersion],
+        );
+
+        if (((updateRes as { affectedRows?: number }).affectedRows ?? 0) === 0) {
+          await conn.rollback();
+          const latest = await fetchClaimDetailForActor(pool, claimId, auth);
+          throw conflict('VERSION_CONFLICT', 'Claim was modified by another user.', {
+            currentClaim: latest,
+          });
+        }
+
+        await writeAuditLog(conn, {
+          organisationId: auth.organisationId,
+          entityType: 'CLAIM',
+          entityId: current.id,
+          action: 'CLAIM_INFO_REQUESTED',
+          actorType: 'USER',
+          actorUserId: auth.userId,
+          changes: {
+            before: { status: current.status },
+            after: {
+              status: 'INFORMATION_REQUESTED',
+              commentId,
+              comment: input.comment,
+            },
+          },
+        });
+
+        const updatedDetail = await fetchClaimDetailForActor(conn, current.id, auth);
+        await conn.commit();
+
+        res.status(200).json({ claim: updatedDetail });
+      } catch (err) {
+        await conn.rollback();
+        throw err;
+      } finally {
+        conn.release();
+      }
+    },
+  );
+
+  // POST /api/v1/claims/:id/respond-info (HANDLER / ADMIN while INFORMATION_REQUESTED -> re-evaluate rules)
+  router.post(
+    '/:id/respond-info',
+    requireRoles('HANDLER', 'ADMIN'),
+    async (req: Request, res: Response) => {
+      const auth = req.auth!;
+      const claimId = String(req.params.id ?? '');
+      const input = respondInfoSchema.parse(req.body);
+      const pool = getDbPool();
+      const conn = await pool.getConnection();
+
+      try {
+        await conn.beginTransaction();
+
+        const current = await lockClaimForWorkflow(conn, pool, claimId, auth, input.expectedVersion);
+
+        if (current.status !== 'INFORMATION_REQUESTED') {
+          throw unprocessableEntity(
+            'INVALID_STATUS_TRANSITION',
+            `Can only respond to information request while in INFORMATION_REQUESTED state (current: ${current.status})`,
+          );
+        }
+
+        if (!current.policy_id) {
+          throw unprocessableEntity(
+            'POLICY_REQUIRED',
+            'A policy must be linked before returning this claim for assessment',
+          );
+        }
+
+        const [policyRows] = await conn.execute<PolicyForWorkflowRow[]>(
+          `SELECT id, cover_type, excess_amount
+           FROM policies
+           WHERE id = ? AND organisation_id = ?
+           LIMIT 1`,
+          [current.policy_id, auth.organisationId],
+        );
+        const linkedPolicy = policyRows[0];
+        if (!linkedPolicy) {
+          throw unprocessableEntity(
+            'POLICY_REQUIRED',
+            'Linked policy could not be found in this organisation',
+          );
+        }
+
+        const now = new Date();
+        const commentId = generateUuidV7();
+
+        await conn.execute(
+          `INSERT INTO claim_comments (
+             id, organisation_id, claim_id, author_user_id, comment_type, body, created_at
+           ) VALUES (?, ?, ?, ?, 'INFO_RESPONSE', ?, ?)`,
+          [commentId, auth.organisationId, current.id, auth.userId, input.comment, now],
+        );
+
+        // E5: Single transaction — invalidate active prior-cycle approvals, increment cycle, clear settlement, re-evaluate rules
+        const [invRes] = await conn.execute(
+          `UPDATE claim_approvals
+           SET invalidated_at = ?, invalidation_reason = 'INFO_REQUEST_RESUBMITTED'
+           WHERE claim_id = ? AND organisation_id = ? AND invalidated_at IS NULL`,
+          [now, current.id, auth.organisationId],
+        );
+        const invalidatedApprovalsCount =
+          (invRes as { affectedRows?: number }).affectedRows ?? 0;
+
+        const nextCycle = Number(current.assessment_cycle) + 1;
+
+        const evaluation = await evaluateOrgRulesForClaim(
+          conn,
+          auth.organisationId,
+          current,
+          linkedPolicy.cover_type,
+        );
+
+        if (evaluation.outcomeType === 'AUTO_DENY') {
+          const [updateRes] = await conn.execute(
+            `UPDATE claims
+             SET status = 'DENIED',
+                 assessment_cycle = ?,
+                 settlement_amount = NULL,
+                 matched_rule_id = ?,
+                 matched_rule_name_snapshot = ?,
+                 required_approvals_count = 0,
+                 approver_group_type = NULL,
+                 priority = NULL,
+                 denied_reason = ?,
+                 denied_by_user_id = NULL,
+                 version = version + 1,
+                 updated_at = ?
+             WHERE id = ? AND organisation_id = ? AND version = ?`,
+            [
+              nextCycle,
+              evaluation.matchedRuleId,
+              evaluation.matchedRuleNameSnapshot,
+              evaluation.denyReason,
+              now,
+              current.id,
+              auth.organisationId,
+              input.expectedVersion,
+            ],
+          );
+
+          if (((updateRes as { affectedRows?: number }).affectedRows ?? 0) === 0) {
+            await conn.rollback();
+            const latest = await fetchClaimDetailForActor(pool, claimId, auth);
+            throw conflict('VERSION_CONFLICT', 'Claim was modified by another user.', {
+              currentClaim: latest,
+            });
+          }
+
+          await writeAuditLog(conn, {
+            organisationId: auth.organisationId,
+            entityType: 'CLAIM',
+            entityId: current.id,
+            action: 'CLAIM_INFO_RESPONDED_AUTO_DENIED',
+            actorType: 'USER',
+            actorUserId: auth.userId,
+            changes: {
+              before: {
+                status: current.status,
+                assessmentCycle: Number(current.assessment_cycle),
+                settlementAmount: current.settlement_amount,
+              },
+              after: {
+                status: 'DENIED',
+                assessmentCycle: nextCycle,
+                settlementAmount: null,
+                invalidatedApprovalsCount,
+                matchedRuleId: evaluation.matchedRuleId,
+                matchedRuleNameSnapshot: evaluation.matchedRuleNameSnapshot,
+                deniedReason: evaluation.denyReason,
+                commentId,
+                comment: input.comment,
+              },
+            },
+          });
+        } else {
+          const [updateRes] = await conn.execute(
+            `UPDATE claims
+             SET status = 'IN_ASSESSMENT',
+                 assessment_cycle = ?,
+                 settlement_amount = NULL,
+                 matched_rule_id = ?,
+                 matched_rule_name_snapshot = ?,
+                 required_approvals_count = ?,
+                 approver_group_type = ?,
+                 priority = ?,
+                 version = version + 1,
+                 updated_at = ?
+             WHERE id = ? AND organisation_id = ? AND version = ?`,
+            [
+              nextCycle,
+              evaluation.matchedRuleId,
+              evaluation.matchedRuleNameSnapshot,
+              evaluation.requiredApprovalsCount,
+              evaluation.approverGroupType,
+              evaluation.priority,
+              now,
+              current.id,
+              auth.organisationId,
+              input.expectedVersion,
+            ],
+          );
+
+          if (((updateRes as { affectedRows?: number }).affectedRows ?? 0) === 0) {
+            await conn.rollback();
+            const latest = await fetchClaimDetailForActor(pool, claimId, auth);
+            throw conflict('VERSION_CONFLICT', 'Claim was modified by another user.', {
+              currentClaim: latest,
+            });
+          }
+
+          const assignedIds =
+            evaluation.approverGroupType === 'NAMED_USERS'
+              ? await insertNamedApproverAssignments(
+                  conn,
+                  auth.organisationId,
+                  current.id,
+                  nextCycle,
+                  evaluation.approverUserIds,
+                  false,
+                  null,
+                  now,
+                )
+              : [];
+
+          await writeAuditLog(conn, {
+            organisationId: auth.organisationId,
+            entityType: 'CLAIM',
+            entityId: current.id,
+            action: 'CLAIM_INFO_RESPONDED',
+            actorType: 'USER',
+            actorUserId: auth.userId,
+            changes: {
+              before: {
+                status: current.status,
+                assessmentCycle: Number(current.assessment_cycle),
+                settlementAmount: current.settlement_amount,
+              },
+              after: {
+                status: 'IN_ASSESSMENT',
+                assessmentCycle: nextCycle,
+                settlementAmount: null,
+                invalidatedApprovalsCount,
+                matchedRuleId: evaluation.matchedRuleId,
+                matchedRuleNameSnapshot: evaluation.matchedRuleNameSnapshot,
+                requiredApprovalsCount: evaluation.requiredApprovalsCount,
+                approverGroupType: evaluation.approverGroupType,
+                priority: evaluation.priority,
+                assignedApproverUserIds: assignedIds,
+                commentId,
+                comment: input.comment,
+              },
+            },
+          });
+        }
+
+        const updatedDetail = await fetchClaimDetailForActor(conn, current.id, auth);
+        await conn.commit();
+
+        res.status(200).json({ claim: updatedDetail });
+      } catch (err) {
+        await conn.rollback();
+        throw err;
+      } finally {
+        conn.release();
+      }
+    },
+  );
+
+  // POST /api/v1/claims/:id/reassign (ADMIN only while IN_ASSESSMENT -> NAMED_USERS, preserves valid approvals)
+  router.post(
+    '/:id/reassign',
+    requireRoles('ADMIN'),
+    async (req: Request, res: Response) => {
+      const auth = req.auth!;
+      const claimId = String(req.params.id ?? '');
+      const input = reassignApproversSchema.parse(req.body);
+      const pool = getDbPool();
+      const conn = await pool.getConnection();
+
+      try {
+        await conn.beginTransaction();
+
+        const current = await lockClaimForWorkflow(conn, pool, claimId, auth, input.expectedVersion);
+
+        if (current.status !== 'IN_ASSESSMENT') {
+          throw unprocessableEntity(
+            'INVALID_STATUS_TRANSITION',
+            `Approvers can only be reassigned while in IN_ASSESSMENT state (current: ${current.status})`,
+          );
+        }
+
+        // E7: Reject if approverUserIds includes acknowledged_by_user_id
+        if (
+          current.acknowledged_by_user_id &&
+          input.approverUserIds.includes(current.acknowledged_by_user_id)
+        ) {
+          throw badRequest(
+            'INVALID_REASSIGNMENT_TARGET',
+            'Cannot assign the user who acknowledged this claim as an approver',
+          );
+        }
+
+        // Validate every target user is active ADJUSTER or ADMIN in this organisation
+        const placeholders = input.approverUserIds.map(() => '?').join(', ');
+        const [targetUsers] = await conn.execute<UserRoleActiveRow[]>(
+          `SELECT id, role, is_active
+           FROM users
+           WHERE organisation_id = ?
+             AND id IN (${placeholders})
+             AND is_active = 1
+             AND role IN ('ADJUSTER', 'ADMIN')`,
+          [auth.organisationId, ...input.approverUserIds],
+        );
+
+        if (targetUsers.length !== input.approverUserIds.length) {
+          throw badRequest(
+            'INVALID_REASSIGNMENT_TARGET',
+            'All reassigned approvers must be active Adjuster or Admin users in this organisation',
+          );
+        }
+
+        const cycle = Number(current.assessment_cycle);
+        const requiredCount = Math.max(1, Number(current.required_approvals_count));
+
+        // E7: Preserve valid current-cycle approvals and verify eligibleNewApprovers + preservedValidApprovals >= required_approvals_count
+        const [activeApprovalRows] = await conn.execute<ApproverUserIdRow[]>(
+          `SELECT approver_user_id
+           FROM claim_approvals
+           WHERE claim_id = ?
+             AND organisation_id = ?
+             AND assessment_cycle = ?
+             AND invalidated_at IS NULL`,
+          [current.id, auth.organisationId, cycle],
+        );
+
+        const preservedApproverIds = new Set(activeApprovalRows.map((r) => r.approver_user_id));
+        const preservedValidApprovals = preservedApproverIds.size;
+        const eligibleNewApprovers = input.approverUserIds.filter(
+          (uid) => !preservedApproverIds.has(uid),
+        ).length;
+
+        if (eligibleNewApprovers + preservedValidApprovals < requiredCount) {
+          throw badRequest(
+            'INSUFFICIENT_APPROVERS',
+            `This claim requires ${requiredCount} approval(s), with ${preservedValidApprovals} already preserved; assign at least ${Math.max(0, requiredCount - preservedValidApprovals)} additional eligible approver(s)`,
+          );
+        }
+
+        const [prevAssignedRows] = await conn.execute<AssignedUserIdRow[]>(
+          `SELECT user_id
+           FROM claim_approver_assignments
+           WHERE claim_id = ? AND organisation_id = ? AND assessment_cycle = ?`,
+          [current.id, auth.organisationId, cycle],
+        );
+        const previousAssignedIds = prevAssignedRows.map((r) => r.user_id);
+
+        const now = new Date();
+
+        // Replace current-cycle assignments with the reassigned NAMED_USERS
+        await conn.execute(
+          `DELETE FROM claim_approver_assignments
+           WHERE claim_id = ? AND organisation_id = ? AND assessment_cycle = ?`,
+          [current.id, auth.organisationId, cycle],
+        );
+
+        await insertNamedApproverAssignments(
+          conn,
+          auth.organisationId,
+          current.id,
+          cycle,
+          input.approverUserIds,
+          true,
+          auth.userId,
+          now,
+        );
+
+        const [updateRes] = await conn.execute(
+          `UPDATE claims
+           SET approver_group_type = 'NAMED_USERS',
+               version = version + 1,
+               updated_at = ?
+           WHERE id = ? AND organisation_id = ? AND version = ?`,
+          [now, current.id, auth.organisationId, input.expectedVersion],
+        );
+
+        if (((updateRes as { affectedRows?: number }).affectedRows ?? 0) === 0) {
+          await conn.rollback();
+          const latest = await fetchClaimDetailForActor(pool, claimId, auth);
+          throw conflict('VERSION_CONFLICT', 'Claim was modified by another user.', {
+            currentClaim: latest,
+          });
+        }
+
+        await writeAuditLog(conn, {
+          organisationId: auth.organisationId,
+          entityType: 'CLAIM',
+          entityId: current.id,
+          action: 'CLAIM_APPROVERS_REASSIGNED',
+          actorType: 'USER',
+          actorUserId: auth.userId,
+          changes: {
+            before: {
+              approverGroupType: current.approver_group_type,
+              assignedApproverUserIds: previousAssignedIds,
+            },
+            after: {
+              approverGroupType: 'NAMED_USERS',
+              assignedApproverUserIds: input.approverUserIds,
+              preservedValidApprovals,
+            },
+          },
+        });
+
+        const updatedDetail = await fetchClaimDetailForActor(conn, current.id, auth);
+        await conn.commit();
+
+        res.status(200).json({ claim: updatedDetail });
+      } catch (err) {
+        await conn.rollback();
+        throw err;
+      } finally {
+        conn.release();
+      }
+    },
+  );
 
   return router;
 }
