@@ -1,0 +1,654 @@
+import { Router, type Request, type Response } from 'express';
+import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise';
+import {
+  toClaimDetailDto,
+  toClaimSummaryDto,
+  type ClaimAuditRow,
+  type ClaimDetailDto,
+  type ClaimJoinedRow,
+} from '../../domain/claimDto.js';
+import { generateClaimReference } from '../../domain/claimReference.js';
+import { buildClaimVisibilityWhere, type ClaimVisibilityActor } from '../../domain/claimVisibility.js';
+import { listClaimsQuerySchema, patchClaimSchema } from '../../domain/schemas.js';
+import { generateUuidV7 } from '../../domain/uuid.js';
+import { getDbPool } from '../../infra/db.js';
+import { enqueuePdfExtractionJob } from '../../infra/queues.js';
+import {
+  buildClaimPdfS3Key,
+  deleteObjectQuietly,
+  getObjectStream,
+  putObjectBuffer,
+  sanitizePdfFilename,
+} from '../../infra/s3.js';
+import { badRequest, conflict, notFound, unprocessableEntity } from '../errors.js';
+import { requireAuth, requireRoles } from '../middleware/auth.js';
+import { uploadClaimPdfSingle, validateUploadedPdf } from '../middleware/upload.js';
+import { writeAuditLog } from '../services/audit.js';
+
+type ClaimQueryRow = ClaimJoinedRow & RowDataPacket;
+type ClaimAuditQueryRow = ClaimAuditRow & RowDataPacket;
+
+interface IdRow extends RowDataPacket {
+  id: string;
+}
+
+interface ClaimListCursorPayload {
+  sb: 'receivedAt' | 'amountClaimed' | 'acknowledgementDeadlineAt';
+  sd: 'asc' | 'desc';
+  v: string | null;
+  id: string;
+}
+
+const UUID_LIKE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CLAIM_SELECT_COLUMNS = `
+  c.id, c.organisation_id, c.claim_reference, c.external_reference, c.policy_id,
+  c.status, c.priority, c.received_at, c.acknowledgement_deadline_at,
+  c.acknowledged_at, c.acknowledged_by_user_id, c.overdue_notified_at,
+  c.source_pdf_s3_key, c.source_pdf_filename, c.source_pdf_size_bytes,
+  c.extraction_status, c.extraction_error, c.extracted_text, c.extracted_fields_json,
+  c.policy_number_value, c.policyholder_name_value, c.incident_date, c.type_of_loss,
+  c.amount_claimed, c.description, c.matched_rule_id, c.matched_rule_name_snapshot,
+  c.required_approvals_count, c.approver_group_type, c.assessment_cycle,
+  c.settlement_amount, c.excess_snapshot, c.amount_payable, c.total_paid,
+  c.approved_at, c.denied_reason, c.denied_by_user_id, c.settled_at,
+  c.version, c.created_by_type, c.created_by_user_id, c.created_by_api_key_id,
+  c.created_at, c.updated_at,
+  p.id AS p_id, p.organisation_id AS p_organisation_id,
+  p.policy_number AS p_policy_number, p.policyholder_name AS p_policyholder_name,
+  p.policyholder_dob AS p_policyholder_dob, p.cover_type AS p_cover_type,
+  p.excess_amount AS p_excess_amount, p.created_by_user_id AS p_created_by_user_id,
+  p.created_at AS p_created_at, p.updated_at AS p_updated_at
+`;
+
+const EDITABLE_STATUSES = new Set(['REPORTED', 'INFORMATION_REQUESTED']);
+const TEMP_ACK_DEADLINE_DAYS = 5; // Replaced by E6 org-timezone business-day calculator in M4.3
+
+function escapeLike(input: string): string {
+  return input.replace(/[\\%_]/g, '\\$&');
+}
+
+function normalizeDateOnly(val: Date | string | null): string | null {
+  if (val === null) return null;
+  if (val instanceof Date) return val.toISOString().slice(0, 10);
+  return String(val).slice(0, 10);
+}
+
+function encodeClaimCursor(payload: ClaimListCursorPayload): string {
+  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+}
+
+function decodeClaimCursor(
+  raw: string,
+  expectedSortBy: ClaimListCursorPayload['sb'],
+  expectedSortDir: ClaimListCursorPayload['sd'],
+): ClaimListCursorPayload | null {
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as Partial<ClaimListCursorPayload>;
+    if (
+      parsed.sb !== expectedSortBy ||
+      parsed.sd !== expectedSortDir ||
+      typeof parsed.id !== 'string' ||
+      !UUID_LIKE_RE.test(parsed.id)
+    ) {
+      return null;
+    }
+    if (parsed.v !== null && typeof parsed.v !== 'string') {
+      return null;
+    }
+    return {
+      sb: parsed.sb,
+      sd: parsed.sd,
+      v: parsed.v ?? null,
+      id: parsed.id,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchClaimDetailForActor(
+  executor: Pool | PoolConnection,
+  claimId: string,
+  actor: ClaimVisibilityActor,
+): Promise<ClaimDetailDto | null> {
+  const vis = buildClaimVisibilityWhere(actor, 'c');
+
+  const [rows] = await executor.execute<ClaimQueryRow[]>(
+    `SELECT ${CLAIM_SELECT_COLUMNS}
+     FROM claims c
+     LEFT JOIN policies p
+       ON p.id = c.policy_id AND p.organisation_id = c.organisation_id
+     WHERE c.id = ? AND ${vis.sql}
+     LIMIT 1`,
+    [claimId, ...vis.params],
+  );
+
+  const claimRow = rows[0];
+  if (!claimRow) {
+    return null;
+  }
+
+  // Strictly entity_type = 'CLAIM' so policy DOB audits never leak on claim detail (ARCHITECTURE.md §4)
+  const [historyRows] = await executor.execute<ClaimAuditQueryRow[]>(
+    `SELECT
+       al.id, al.action, al.actor_type, al.actor_user_id, al.actor_api_key_id,
+       u.full_name AS actor_user_name, al.changes_json, al.created_at
+     FROM audit_logs al
+     LEFT JOIN users u ON u.id = al.actor_user_id
+     WHERE al.organisation_id = ? AND al.entity_type = 'CLAIM' AND al.entity_id = ?
+     ORDER BY al.created_at DESC, al.id DESC
+     LIMIT 100`,
+    [actor.organisationId, claimRow.id],
+  );
+
+  return toClaimDetailDto(claimRow, actor.role, historyRows);
+}
+
+export function createClaimsRouter(): Router {
+  const router = Router();
+
+  router.use(requireAuth);
+
+  // POST /api/v1/claims — Upload PDF (<= 10 MB), store in SeaweedFS S3, create REPORTED claim & enqueue extraction
+  router.post(
+    '/',
+    requireRoles('HANDLER', 'ADMIN'),
+    uploadClaimPdfSingle,
+    async (req: Request, res: Response) => {
+      const auth = req.auth!;
+      const file = validateUploadedPdf(req.file);
+
+      const claimId = generateUuidV7();
+      const safeFilename = sanitizePdfFilename(file.originalname || 'claim.pdf');
+      const s3Key = buildClaimPdfS3Key(auth.organisationId, claimId, safeFilename);
+      const receivedAt = new Date();
+      // Temporary +5d placeholder until M4.3 implements E6 org-timezone business-day calculator
+      const acknowledgementDeadlineAt = new Date(
+        receivedAt.getTime() + TEMP_ACK_DEADLINE_DAYS * 24 * 60 * 60 * 1000,
+      );
+
+      // 1. Upload validated PDF buffer to S3 (SeaweedFS / AWS S3)
+      await putObjectBuffer(s3Key, file.buffer, 'application/pdf');
+
+      const pool = getDbPool();
+      const conn = await pool.getConnection();
+      let inserted = false;
+      let claimReference = '';
+
+      try {
+        for (let attempt = 0; attempt < 5; attempt++) {
+          claimReference = generateClaimReference(receivedAt);
+          await conn.beginTransaction();
+
+          try {
+            await conn.execute(
+              `INSERT INTO claims (
+                 id, organisation_id, claim_reference, status,
+                 received_at, acknowledgement_deadline_at,
+                 source_pdf_s3_key, source_pdf_filename, source_pdf_size_bytes,
+                 extraction_status, version, created_by_type, created_by_user_id,
+                 created_at, updated_at
+               ) VALUES (?, ?, ?, 'REPORTED', ?, ?, ?, ?, ?, 'PENDING', 1, 'USER', ?, ?, ?)`,
+              [
+                claimId,
+                auth.organisationId,
+                claimReference,
+                receivedAt,
+                acknowledgementDeadlineAt,
+                s3Key,
+                safeFilename,
+                file.buffer.byteLength,
+                auth.userId,
+                receivedAt,
+                receivedAt,
+              ],
+            );
+
+            await writeAuditLog(conn, {
+              organisationId: auth.organisationId,
+              entityType: 'CLAIM',
+              entityId: claimId,
+              action: 'CLAIM_CREATED',
+              actorType: 'USER',
+              actorUserId: auth.userId,
+              changes: {
+                before: null,
+                after: {
+                  claimReference,
+                  status: 'REPORTED',
+                  sourcePdfFilename: safeFilename,
+                  sourcePdfSizeBytes: file.buffer.byteLength,
+                },
+              },
+            });
+
+            await conn.commit();
+            inserted = true;
+            break;
+          } catch (err: unknown) {
+            await conn.rollback();
+            const mysqlErr = err as { code?: string; message?: string };
+            if (
+              mysqlErr.code === 'ER_DUP_ENTRY' &&
+              mysqlErr.message?.includes('idx_claims_org_ref') &&
+              attempt < 4
+            ) {
+              continue;
+            }
+            throw err;
+          }
+        }
+      } catch (err) {
+        if (!inserted) {
+          await deleteObjectQuietly(s3Key);
+        }
+        throw err;
+      } finally {
+        conn.release();
+      }
+
+      if (!inserted) {
+        await deleteObjectQuietly(s3Key);
+        throw conflict('CLAIM_REFERENCE_COLLISION', 'Unable to allocate unique claim reference');
+      }
+
+      // 2. Enqueue BullMQ pdf-extraction job
+      try {
+        await enqueuePdfExtractionJob({
+          claimId,
+          organisationId: auth.organisationId,
+          s3Key,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message.slice(0, 500) : 'Failed to enqueue extraction job';
+        await pool.execute(
+          `UPDATE claims
+           SET extraction_status = 'FAILED', extraction_error = ?, updated_at = ?
+           WHERE id = ? AND organisation_id = ?`,
+          [message, new Date(), claimId, auth.organisationId],
+        );
+      }
+
+      const [rows] = await pool.execute<ClaimQueryRow[]>(
+        `SELECT ${CLAIM_SELECT_COLUMNS}
+         FROM claims c
+         LEFT JOIN policies p
+           ON p.id = c.policy_id AND p.organisation_id = c.organisation_id
+         WHERE c.id = ? AND c.organisation_id = ?
+         LIMIT 1`,
+        [claimId, auth.organisationId],
+      );
+
+      res.status(201).json({
+        claim: toClaimSummaryDto(rows[0]!, auth.role),
+      });
+    },
+  );
+
+  // GET /api/v1/claims — Tenant & Adjuster-scoped list with filters, sorting & keyset pagination
+  router.get('/', async (req: Request, res: Response) => {
+    const auth = req.auth!;
+    const query = listClaimsQuerySchema.parse(req.query);
+    const pool = getDbPool();
+    const now = new Date();
+
+    const vis = buildClaimVisibilityWhere(auth, 'c');
+    const conditions: string[] = [vis.sql];
+    const params: Array<string | number | Date | null> = [...vis.params];
+
+    if (query.status !== undefined) {
+      conditions.push('c.status = ?');
+      params.push(query.status);
+    }
+
+    if (query.typeOfLoss !== undefined) {
+      conditions.push('c.type_of_loss = ?');
+      params.push(query.typeOfLoss);
+    }
+
+    if (query.policyId !== undefined) {
+      conditions.push('c.policy_id = ?');
+      params.push(query.policyId);
+    }
+
+    if (query.extractionStatus !== undefined) {
+      conditions.push('c.extraction_status = ?');
+      params.push(query.extractionStatus);
+    }
+
+    if (query.overdueOnly === true) {
+      conditions.push(`c.status = 'REPORTED' AND c.acknowledgement_deadline_at < ?`);
+      params.push(now);
+    }
+
+    if (query.q !== undefined) {
+      const pattern = `%${escapeLike(query.q)}%`;
+      conditions.push(
+        `(c.claim_reference LIKE ? ESCAPE "\\\\" OR c.policy_number_value LIKE ? ESCAPE "\\\\" OR c.policyholder_name_value LIKE ? ESCAPE "\\\\")`,
+      );
+      params.push(pattern, pattern, pattern);
+    }
+
+    const dirSql = query.sortDir === 'asc' ? 'ASC' : 'DESC';
+    const op = query.sortDir === 'asc' ? '>' : '<';
+
+    let orderBySql: string;
+    if (query.sortBy === 'receivedAt') {
+      orderBySql = `c.received_at ${dirSql}, c.id ${dirSql}`;
+    } else if (query.sortBy === 'acknowledgementDeadlineAt') {
+      orderBySql = `c.acknowledgement_deadline_at ${dirSql}, c.id ${dirSql}`;
+    } else {
+      // Push NULL amount_claimed to the end regardless of asc/desc direction
+      orderBySql = `(c.amount_claimed IS NULL) ASC, c.amount_claimed ${dirSql}, c.id ${dirSql}`;
+    }
+
+    if (query.cursor !== undefined) {
+      const decoded = decodeClaimCursor(query.cursor, query.sortBy, query.sortDir);
+      if (!decoded) {
+        throw badRequest('INVALID_CURSOR', 'Invalid pagination cursor');
+      }
+
+      if (query.sortBy === 'receivedAt' || query.sortBy === 'acknowledgementDeadlineAt') {
+        const col = query.sortBy === 'receivedAt' ? 'c.received_at' : 'c.acknowledgement_deadline_at';
+        const cursorDate = decoded.v ? new Date(decoded.v) : null;
+        if (!cursorDate || Number.isNaN(cursorDate.getTime())) {
+          throw badRequest('INVALID_CURSOR', 'Invalid cursor timestamp');
+        }
+        conditions.push(`(${col} ${op} ? OR (${col} = ? AND c.id ${op} ?))`);
+        params.push(cursorDate, cursorDate, decoded.id);
+      } else {
+        // amountClaimed cursor with NULLs always last
+        if (decoded.v === null) {
+          conditions.push(`(c.amount_claimed IS NULL AND c.id ${op} ?)`);
+          params.push(decoded.id);
+        } else {
+          conditions.push(
+            `(c.amount_claimed IS NULL OR c.amount_claimed ${op} ? OR (c.amount_claimed = ? AND c.id ${op} ?))`,
+          );
+          params.push(decoded.v, decoded.v, decoded.id);
+        }
+      }
+    }
+
+    const fetchLimit = query.limit + 1;
+    const [rows] = await pool.execute<ClaimQueryRow[]>(
+      `SELECT ${CLAIM_SELECT_COLUMNS}
+       FROM claims c
+       LEFT JOIN policies p
+         ON p.id = c.policy_id AND p.organisation_id = c.organisation_id
+       WHERE ${conditions.join(' AND ')}
+       ORDER BY ${orderBySql}
+       LIMIT ${fetchLimit}`,
+      params,
+    );
+
+    const hasMore = rows.length > query.limit;
+    const pageRows = hasMore ? rows.slice(0, query.limit) : rows;
+    const lastRow = pageRows[pageRows.length - 1];
+
+    let nextCursor: string | null = null;
+    if (hasMore && lastRow) {
+      let v: string | null;
+      if (query.sortBy === 'receivedAt') {
+        v =
+          lastRow.received_at instanceof Date
+            ? lastRow.received_at.toISOString()
+            : new Date(lastRow.received_at).toISOString();
+      } else if (query.sortBy === 'acknowledgementDeadlineAt') {
+        v =
+          lastRow.acknowledgement_deadline_at instanceof Date
+            ? lastRow.acknowledgement_deadline_at.toISOString()
+            : new Date(lastRow.acknowledgement_deadline_at).toISOString();
+      } else {
+        v = lastRow.amount_claimed !== null ? String(lastRow.amount_claimed) : null;
+      }
+
+      nextCursor = encodeClaimCursor({
+        sb: query.sortBy,
+        sd: query.sortDir,
+        v,
+        id: lastRow.id,
+      });
+    }
+
+    res.status(200).json({
+      data: pageRows.map((row) => toClaimSummaryDto(row, auth.role, now)),
+      nextCursor,
+      hasMore,
+    });
+  });
+
+  // GET /api/v1/claims/:id — Full claim detail (tenant + Adjuster visibility 404, role-aware policy DOB redaction)
+  router.get('/:id', async (req: Request, res: Response) => {
+    const auth = req.auth!;
+    const claimId = String(req.params.id ?? '');
+    const pool = getDbPool();
+
+    const detail = await fetchClaimDetailForActor(pool, claimId, auth);
+    if (!detail) {
+      throw notFound('CLAIM_NOT_FOUND', 'Claim not found');
+    }
+
+    res.status(200).json({ claim: detail });
+  });
+
+  // GET /api/v1/claims/:id/document — Stream original PDF from SeaweedFS/S3 (tenant + Adjuster visibility 404)
+  router.get('/:id/document', async (req: Request, res: Response) => {
+    const auth = req.auth!;
+    const claimId = String(req.params.id ?? '');
+    const pool = getDbPool();
+    const vis = buildClaimVisibilityWhere(auth, 'c');
+
+    interface DocRow extends RowDataPacket {
+      source_pdf_s3_key: string;
+      source_pdf_filename: string;
+    }
+
+    const [rows] = await pool.execute<DocRow[]>(
+      `SELECT c.source_pdf_s3_key, c.source_pdf_filename
+       FROM claims c
+       WHERE c.id = ? AND ${vis.sql}
+       LIMIT 1`,
+      [claimId, ...vis.params],
+    );
+
+    const doc = rows[0];
+    if (!doc) {
+      throw notFound('CLAIM_NOT_FOUND', 'Claim not found');
+    }
+
+    const { stream, contentLength } = await getObjectStream(doc.source_pdf_s3_key);
+    const safeFilename = sanitizePdfFilename(doc.source_pdf_filename);
+
+    res.status(200);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="${safeFilename}"`);
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (contentLength !== undefined) {
+      res.setHeader('Content-Length', String(contentLength));
+    }
+
+    stream.on('error', (streamErr) => {
+      if (!res.headersSent) {
+        res.status(502).json({
+          error: {
+            code: 'DOCUMENT_STREAM_ERROR',
+            message: 'Failed to read PDF document from storage',
+          },
+        });
+      } else {
+        res.destroy(streamErr);
+      }
+    });
+
+    stream.pipe(res);
+  });
+
+  // PATCH /api/v1/claims/:id — Edit extracted fields & link/unlink policy (HANDLER/ADMIN in REPORTED or INFORMATION_REQUESTED)
+  router.patch('/:id', requireRoles('HANDLER', 'ADMIN'), async (req: Request, res: Response) => {
+    const auth = req.auth!;
+    const claimId = String(req.params.id ?? '');
+    const input = patchClaimSchema.parse(req.body);
+    const pool = getDbPool();
+    const conn = await pool.getConnection();
+
+    try {
+      await conn.beginTransaction();
+
+      // Lock claim row inside tenant scope (cross-org -> 404)
+      const [rows] = await conn.execute<ClaimQueryRow[]>(
+        `SELECT ${CLAIM_SELECT_COLUMNS}
+         FROM claims c
+         LEFT JOIN policies p
+           ON p.id = c.policy_id AND p.organisation_id = c.organisation_id
+         WHERE c.id = ? AND c.organisation_id = ?
+         LIMIT 1
+         FOR UPDATE`,
+        [claimId, auth.organisationId],
+      );
+
+      const current = rows[0];
+      if (!current) {
+        throw notFound('CLAIM_NOT_FOUND', 'Claim not found');
+      }
+
+      // E2: Policy linking & field editing permitted only in REPORTED or INFORMATION_REQUESTED
+      if (!EDITABLE_STATUSES.has(current.status)) {
+        throw unprocessableEntity(
+          'CLAIM_NOT_EDITABLE',
+          `Claim fields and linked policy can only be edited while in REPORTED or INFORMATION_REQUESTED state (current: ${current.status})`,
+        );
+      }
+
+      // E9: Validate optimistic lock version before applying changes
+      if (Number(current.version) !== input.expectedVersion) {
+        await conn.rollback();
+        const latest = await fetchClaimDetailForActor(pool, claimId, auth);
+        throw conflict(
+          'VERSION_CONFLICT',
+          'Claim was modified by another user. Reload the latest version and try again.',
+          { currentClaim: latest },
+        );
+      }
+
+      // Validate policyId belongs to the same organisation (cross-org policy -> 404)
+      if (input.policyId !== undefined && input.policyId !== null) {
+        const [policyRows] = await conn.execute<IdRow[]>(
+          `SELECT id FROM policies WHERE id = ? AND organisation_id = ? LIMIT 1`,
+          [input.policyId, auth.organisationId],
+        );
+        if (!policyRows[0]) {
+          throw notFound('POLICY_NOT_FOUND', 'Policy not found');
+        }
+      }
+
+      const setClauses: string[] = [];
+      const values: Array<string | number | Date | null> = [];
+      const before: Record<string, unknown> = {};
+      const after: Record<string, unknown> = {};
+
+      if (input.policyId !== undefined && input.policyId !== current.policy_id) {
+        before.policyId = current.policy_id;
+        after.policyId = input.policyId;
+        setClauses.push('policy_id = ?');
+        values.push(input.policyId);
+      }
+
+      if (
+        input.policyNumberValue !== undefined &&
+        input.policyNumberValue !== current.policy_number_value
+      ) {
+        before.policyNumberValue = current.policy_number_value;
+        after.policyNumberValue = input.policyNumberValue;
+        setClauses.push('policy_number_value = ?');
+        values.push(input.policyNumberValue);
+      }
+
+      if (
+        input.policyholderNameValue !== undefined &&
+        input.policyholderNameValue !== current.policyholder_name_value
+      ) {
+        before.policyholderNameValue = current.policyholder_name_value;
+        after.policyholderNameValue = input.policyholderNameValue;
+        setClauses.push('policyholder_name_value = ?');
+        values.push(input.policyholderNameValue);
+      }
+
+      const currentIncidentDate = normalizeDateOnly(current.incident_date);
+      if (input.incidentDate !== undefined && input.incidentDate !== currentIncidentDate) {
+        before.incidentDate = currentIncidentDate;
+        after.incidentDate = input.incidentDate;
+        setClauses.push('incident_date = ?');
+        values.push(input.incidentDate);
+      }
+
+      if (input.typeOfLoss !== undefined && input.typeOfLoss !== current.type_of_loss) {
+        before.typeOfLoss = current.type_of_loss;
+        after.typeOfLoss = input.typeOfLoss;
+        setClauses.push('type_of_loss = ?');
+        values.push(input.typeOfLoss);
+      }
+
+      const currentAmount = current.amount_claimed !== null ? String(current.amount_claimed) : null;
+      if (input.amountClaimed !== undefined && input.amountClaimed !== currentAmount) {
+        before.amountClaimed = currentAmount;
+        after.amountClaimed = input.amountClaimed;
+        setClauses.push('amount_claimed = ?');
+        values.push(input.amountClaimed);
+      }
+
+      if (input.description !== undefined && input.description !== current.description) {
+        before.description = current.description;
+        after.description = input.description;
+        setClauses.push('description = ?');
+        values.push(input.description);
+      }
+
+      if (setClauses.length > 0) {
+        const now = new Date();
+        setClauses.push('version = version + 1', 'updated_at = ?');
+        values.push(now, current.id, auth.organisationId, input.expectedVersion);
+
+        const [result] = await conn.execute(
+          `UPDATE claims
+           SET ${setClauses.join(', ')}
+           WHERE id = ? AND organisation_id = ? AND version = ?`,
+          values,
+        );
+
+        const affectedRows = (result as { affectedRows?: number }).affectedRows ?? 0;
+        if (affectedRows === 0) {
+          await conn.rollback();
+          const latest = await fetchClaimDetailForActor(pool, claimId, auth);
+          throw conflict(
+            'VERSION_CONFLICT',
+            'Claim was modified by another user. Reload the latest version and try again.',
+            { currentClaim: latest },
+          );
+        }
+
+        await writeAuditLog(conn, {
+          organisationId: auth.organisationId,
+          entityType: 'CLAIM',
+          entityId: current.id,
+          action: 'CLAIM_UPDATED',
+          actorType: 'USER',
+          actorUserId: auth.userId,
+          changes: { before, after },
+        });
+      }
+
+      const updatedDetail = await fetchClaimDetailForActor(conn, current.id, auth);
+      await conn.commit();
+
+      res.status(200).json({ claim: updatedDetail });
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  });
+
+  return router;
+}

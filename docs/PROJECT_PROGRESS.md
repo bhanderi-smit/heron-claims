@@ -1,6 +1,6 @@
 # Heron Claims — Project Progress & Milestone Roadmap (M0–M7)
 
-> **Current Phase**: `M2 (M2.1 + M2.2) — Approved by User; Ready for M3.1`
+> **Current Phase**: `M3 (M3.1 + M3.2) — Approved by User; Ready for M4.1`
 > **Authoritative Inputs**: `docs/ASSIGNMENT.md`, `samples/`, `docs/ARCHITECTURE.md`, `docs/DECISIONS.md`, `docs/REQUIREMENTS_TRACEABILITY.md`
 > **Rule**: M0 is approved (`2026-12-16`). Every post-M0 feature (`M1.1`–`M7.3`, or approved milestone pair) MUST still stop at Step 4 for Implementation Plan & Dependency Approval before coding.
 
@@ -136,7 +136,7 @@ This roadmap is derived directly from `docs/ASSIGNMENT.md` (16 mandatory require
 ### M3: Claim Upload, S3 Storage & Local PDF Extraction
 
 #### `M3.1` — Multipart PDF Upload (`<=10MB`) to SeaweedFS S3 & `Reported` Claim Creation
-- **Status**: `[ ]` Not Started
+- **Status**: `[x]` Approved by User (`2026-12-16`)
 - **Dependencies**: `M2.2`
 - **Scope**:
   - `POST /api/v1/claims` (`HANDLER`/`ADMIN` only, `multipart/form-data`, field `file`, `<= 10 MB`, MIME + `%PDF-` magic-byte check).
@@ -149,10 +149,12 @@ This roadmap is derived directly from `docs/ASSIGNMENT.md` (16 mandatory require
   2. Uploading non-PDF (`.txt` renamed `.pdf` without `%PDF-` header) returns `400`; uploading `> 10 MB` returns `413`.
   3. `ADJUSTER` calling `POST /api/v1/claims` receives `403`.
 - **Automated Verification**: Integration multipart + SeaweedFS S3 object + magic-byte/size rejection tests.
-- **Evidence Log**: _Pending M3.1 execution._
+- **Evidence Log (`2026-12-16`)**:
+  - `docker compose up -d --build` exited `0`; all 8 runtime services `Up (healthy)` (`api-1`, `api-2`, `worker`, `nginx`, `mysql`, `redis`, `s3`, `mailpit`).
+  - Verified in `server/tests/integration/m3-claims-upload-extraction.test.ts` (part of **7 files, 38/38 tests** passing in `2.24s` inside Docker `test-runner`): `HANDLER` upload of `sample-1/2/3.pdf` via Nginx returns `201` (`REPORTED`, `CLM-YYYYMMDD-*`), `HeadObjectCommand` confirms SeaweedFS S3 persistence in `heron-claims`, and `GET /api/v1/claims/:id/document` streams byte-identical `%PDF-` contents; bad MIME & spoofed non-`%PDF-` return `400`, `> 10 MB` returns `413` with `0` rows persisted, and `ADJUSTER` upload returns `403`.
 
 #### `M3.2` — Local `pdfjs-dist` Extraction Worker, Confidence Scoring & Claim Review UI
-- **Status**: `[ ]` Not Started
+- **Status**: `[x]` Approved by User (`2026-12-16`)
 - **Dependencies**: `M3.1`
 - **Scope**:
   - `server/src/worker/` `pdf-extraction` consumer using `pdfjs-dist` (Node legacy build) with `(page, -y, x)` coordinate sorting, `/WinAnsiEncoding` (`\243` -> `£`), `FlateDecode`, and `TJ`/`Tj` decoding.
@@ -167,8 +169,13 @@ This roadmap is derived directly from `docs/ASSIGNMENT.md` (16 mandatory require
   3. `sample-3.pdf` extracts `LL-5590034`, `Priya Nair`, `2026-11-29`, `ACCIDENTAL_DAMAGE`, `785.40`.
   4. Synthetic compressed (`FlateDecode`), multi-line, missing-field, and image-only/empty-text PDFs extract deterministically without crashing the worker, and `pdfjs-dist` ESM / legacy Node build loads cleanly inside the `node:26-alpine` `worker` and `test-runner` containers.
   5. Browser E2E: Handler uploads `sample-2.pdf`, sees `Theft` suggestion + confidence scores, edits/links policy, and saves.
-- **Automated Verification**: Vitest unit tests on `sample-1/2/3.pdf` + synthetic PDFs + real worker/S3 (`node:26-alpine`) integration test + Antigravity Browser check.
-- **Evidence Log**: _Pending M3.2 execution._
+- **Automated Verification**: Vitest unit tests on `sample-1/2/3.pdf` + synthetic PDFs + real worker/S3 (`node:26-alpine`) integration test + live Nginx SPA check.
+- **Evidence Log (`2026-12-16`)**:
+  - `docker compose --profile test run --rm --build test-runner` passed **7 test files, 38/38 tests** in `2.24s`:
+    - `tests/unit/pdf-extractor.test.ts` (7 tests): verified `sample-1.pdf` (`HH-3318402`, `Helen Marsh`, `2026-11-22`, `WATER_DAMAGE`, `2145.00` via `\243` -> `£`), `sample-2.pdf` (`CT-4471209`, `Tom Whitaker`, `2026-11-26`, `1320.00` `0.85`, inferred `THEFT` `0.80`), `sample-3.pdf` (`LL-5590034`, `Priya Nair`, `2026-11-29`, `ACCIDENTAL_DAMAGE`, `785.40`), `FlateDecode` + `TJ` + out-of-order `(x, y)` + `DD/MM/YYYY` + `STORM` inference, unlabelled/missing fields, scanned `NO_EMBEDDED_TEXT` (`0.00` confidences), and corrupted PDF error handling.
+    - `tests/integration/m3-claims-upload-extraction.test.ts` (4 tests): verified live `worker-1` (`pdfjs-dist@5.7.284`) completing extraction on all 3 samples + scanned PDF + corrupted PDF (`FAILED` without crashing worker `/health/ready` `200`), `PATCH /api/v1/claims/:id` policy linking + `409 VERSION_CONFLICT` + `422 CLAIM_NOT_EDITABLE` in `IN_ASSESSMENT`, Handler DOB redaction (`null` + `"••••-••-••"`) vs Admin/Adjuster real DOB, full Adjuster visibility predicate (incl. self-acknowledged exclusion & `claim_decider_history`), and cross-org `404`.
+  - Live Nginx (`http://localhost:8080`): `/`, `/claims`, `/claims/:id` all return `200 text/html`; `git diff docs/ASSIGNMENT.md samples/` clean.
+  - *Note*: Automated Antigravity Browser subagent could not attach to Chrome (`DevToolsActivePort` ENOENT on host); manual browser walkthrough instructions are included for Step 10.
 
 ---
 

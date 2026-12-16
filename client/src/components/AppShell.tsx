@@ -15,7 +15,7 @@ export function AppShell() {
 
   const handleLogout = () => {
     logout();
-    void navigate('/login', { replace: true });
+    void navigate('/login', { replace: true, state: null });
   };
 
   const navItems: Array<{ to: string; label: string; active: boolean }> = [

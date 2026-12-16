@@ -1,0 +1,328 @@
+import type {
+  ActorType,
+  ApproverGroupType,
+  ClaimPriority,
+  ClaimStatus,
+  CoverType,
+  ExtractionStatus,
+  TypeOfLoss,
+  UserRole,
+} from './enums.js';
+import { toPolicyDto, type PolicyDto, type PolicyRow } from './policyDto.js';
+
+export type ExtractedFieldSource = 'LABELLED' | 'UNLABELLED' | 'INFERRED' | 'FALLBACK' | 'MISSING';
+
+export interface ExtractedFieldResult<T> {
+  value: T | null;
+  confidence: number;
+  source: ExtractedFieldSource;
+}
+
+export interface ExtractedFieldsJson {
+  policyNumber: ExtractedFieldResult<string>;
+  policyholderName: ExtractedFieldResult<string>;
+  dateOfIncident: ExtractedFieldResult<string>;
+  typeOfLoss: ExtractedFieldResult<TypeOfLoss>;
+  amountClaimed: ExtractedFieldResult<string>;
+  description: ExtractedFieldResult<string>;
+  warnings: string[];
+  meta: {
+    pageCount: number;
+    extractorVersion: string;
+  };
+}
+
+export interface ClaimJoinedRow {
+  id: string;
+  organisation_id: string;
+  claim_reference: string;
+  external_reference: string | null;
+  policy_id: string | null;
+  status: ClaimStatus;
+  priority: ClaimPriority | null;
+  received_at: Date | string;
+  acknowledgement_deadline_at: Date | string;
+  acknowledged_at: Date | string | null;
+  acknowledged_by_user_id: string | null;
+  overdue_notified_at: Date | string | null;
+  source_pdf_s3_key: string;
+  source_pdf_filename: string;
+  source_pdf_size_bytes: number;
+  extraction_status: ExtractionStatus;
+  extraction_error: string | null;
+  extracted_text: string | null;
+  extracted_fields_json: string | ExtractedFieldsJson | null;
+  policy_number_value: string | null;
+  policyholder_name_value: string | null;
+  incident_date: Date | string | null;
+  type_of_loss: TypeOfLoss | null;
+  amount_claimed: string | null;
+  description: string | null;
+  matched_rule_id: string | null;
+  matched_rule_name_snapshot: string | null;
+  required_approvals_count: number;
+  approver_group_type: ApproverGroupType | null;
+  assessment_cycle: number;
+  settlement_amount: string | null;
+  excess_snapshot: string | null;
+  amount_payable: string | null;
+  total_paid: string;
+  approved_at: Date | string | null;
+  denied_reason: string | null;
+  denied_by_user_id: string | null;
+  settled_at: Date | string | null;
+  version: number;
+  created_by_type: 'USER' | 'API_KEY';
+  created_by_user_id: string | null;
+  created_by_api_key_id: string | null;
+  created_at: Date | string;
+  updated_at: Date | string;
+
+  // Optional joined policy columns (aliased p_*)
+  p_id?: string | null;
+  p_organisation_id?: string | null;
+  p_policy_number?: string | null;
+  p_policyholder_name?: string | null;
+  p_policyholder_dob?: Date | string | null;
+  p_cover_type?: CoverType | null;
+  p_excess_amount?: string | null;
+  p_created_by_user_id?: string | null;
+  p_created_at?: Date | string | null;
+  p_updated_at?: Date | string | null;
+}
+
+export interface ClaimAuditRow {
+  id: string;
+  action: string;
+  actor_type: ActorType;
+  actor_user_id: string | null;
+  actor_api_key_id: string | null;
+  actor_user_name: string | null;
+  changes_json: string | Record<string, unknown>;
+  created_at: Date | string;
+}
+
+export interface ClaimAuditEntryDto {
+  id: string;
+  action: string;
+  actorType: ActorType;
+  actorUserId: string | null;
+  actorApiKeyId: string | null;
+  actorUserName: string | null;
+  changes: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface ClaimSummaryDto {
+  id: string;
+  organisationId: string;
+  claimReference: string;
+  externalReference: string | null;
+  policyId: string | null;
+  policy: PolicyDto | null;
+  status: ClaimStatus;
+  priority: ClaimPriority | null;
+  receivedAt: string;
+  acknowledgementDeadlineAt: string;
+  isOverdue: boolean;
+  acknowledgedAt: string | null;
+  acknowledgedByUserId: string | null;
+  sourcePdfFilename: string;
+  sourcePdfSizeBytes: number;
+  extractionStatus: ExtractionStatus;
+  extractionError: string | null;
+  extractedFields: ExtractedFieldsJson | null;
+  policyNumberValue: string | null;
+  policyholderNameValue: string | null;
+  incidentDate: string | null;
+  typeOfLoss: TypeOfLoss | null;
+  amountClaimed: string | null;
+  description: string | null;
+  matchedRuleId: string | null;
+  matchedRuleNameSnapshot: string | null;
+  requiredApprovalsCount: number;
+  approverGroupType: ApproverGroupType | null;
+  assessmentCycle: number;
+  settlementAmount: string | null;
+  excessSnapshot: string | null;
+  amountPayable: string | null;
+  totalPaid: string;
+  approvedAt: string | null;
+  deniedReason: string | null;
+  deniedByUserId: string | null;
+  settledAt: string | null;
+  version: number;
+  createdByType: 'USER' | 'API_KEY';
+  createdByUserId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ClaimDetailDto extends ClaimSummaryDto {
+  extractedText: string | null;
+  history: ClaimAuditEntryDto[];
+  approvals: unknown[];
+  payments: unknown[];
+  comments: unknown[];
+  activeViewers: unknown[];
+}
+
+function toIsoString(val: Date | string): string {
+  return val instanceof Date ? val.toISOString() : new Date(val).toISOString();
+}
+
+function toNullableIsoString(val: Date | string | null | undefined): string | null {
+  if (val === null || val === undefined) {
+    return null;
+  }
+  return toIsoString(val);
+}
+
+function toNullableDateOnly(val: Date | string | null | undefined): string | null {
+  if (val === null || val === undefined) {
+    return null;
+  }
+  if (val instanceof Date) {
+    return val.toISOString().slice(0, 10);
+  }
+  return String(val).slice(0, 10);
+}
+
+function parseExtractedFields(
+  raw: string | ExtractedFieldsJson | null | undefined,
+): ExtractedFieldsJson | null {
+  if (!raw) {
+    return null;
+  }
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw) as ExtractedFieldsJson;
+    } catch {
+      return null;
+    }
+  }
+  return raw;
+}
+
+function parseJsonObject(raw: string | Record<string, unknown>): Record<string, unknown> {
+  if (typeof raw === 'string') {
+    try {
+      return JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      return {};
+    }
+  }
+  return raw;
+}
+
+function extractNestedPolicy(row: ClaimJoinedRow, actorRole: UserRole): PolicyDto | null {
+  if (!row.p_id || !row.p_organisation_id || !row.p_policy_number || !row.p_policyholder_name) {
+    return null;
+  }
+  const policyRow: PolicyRow = {
+    id: row.p_id,
+    organisation_id: row.p_organisation_id,
+    policy_number: row.p_policy_number,
+    policyholder_name: row.p_policyholder_name,
+    policyholder_dob:
+      row.p_policyholder_dob instanceof Date
+        ? row.p_policyholder_dob.toISOString().slice(0, 10)
+        : String(row.p_policyholder_dob ?? ''),
+    cover_type: row.p_cover_type!,
+    excess_amount: String(row.p_excess_amount ?? '0.00'),
+    created_by_user_id: row.p_created_by_user_id ?? null,
+    created_at: row.p_created_at ?? row.created_at,
+    updated_at: row.p_updated_at ?? row.updated_at,
+  };
+  return toPolicyDto(policyRow, actorRole);
+}
+
+/**
+ * Projects a claim row + optional joined policy into a role-aware ClaimSummaryDto.
+ * Policyholder DOB redaction for HANDLER is enforced via toPolicyDto (E1).
+ */
+export function toClaimSummaryDto(
+  row: ClaimJoinedRow,
+  actorRole: UserRole,
+  now: Date = new Date(),
+): ClaimSummaryDto {
+  const deadline =
+    row.acknowledgement_deadline_at instanceof Date
+      ? row.acknowledgement_deadline_at
+      : new Date(row.acknowledgement_deadline_at);
+
+  return {
+    id: row.id,
+    organisationId: row.organisation_id,
+    claimReference: row.claim_reference,
+    externalReference: row.external_reference,
+    policyId: row.policy_id,
+    policy: extractNestedPolicy(row, actorRole),
+    status: row.status,
+    priority: row.priority,
+    receivedAt: toIsoString(row.received_at),
+    acknowledgementDeadlineAt: deadline.toISOString(),
+    isOverdue: row.status === 'REPORTED' && now.getTime() > deadline.getTime(),
+    acknowledgedAt: toNullableIsoString(row.acknowledged_at),
+    acknowledgedByUserId: row.acknowledged_by_user_id,
+    sourcePdfFilename: row.source_pdf_filename,
+    sourcePdfSizeBytes: Number(row.source_pdf_size_bytes),
+    extractionStatus: row.extraction_status,
+    extractionError: row.extraction_error,
+    extractedFields: parseExtractedFields(row.extracted_fields_json),
+    policyNumberValue: row.policy_number_value,
+    policyholderNameValue: row.policyholder_name_value,
+    incidentDate: toNullableDateOnly(row.incident_date),
+    typeOfLoss: row.type_of_loss,
+    amountClaimed: row.amount_claimed !== null ? String(row.amount_claimed) : null,
+    description: row.description,
+    matchedRuleId: row.matched_rule_id,
+    matchedRuleNameSnapshot: row.matched_rule_name_snapshot,
+    requiredApprovalsCount: Number(row.required_approvals_count),
+    approverGroupType: row.approver_group_type,
+    assessmentCycle: Number(row.assessment_cycle),
+    settlementAmount: row.settlement_amount !== null ? String(row.settlement_amount) : null,
+    excessSnapshot: row.excess_snapshot !== null ? String(row.excess_snapshot) : null,
+    amountPayable: row.amount_payable !== null ? String(row.amount_payable) : null,
+    totalPaid: String(row.total_paid),
+    approvedAt: toNullableIsoString(row.approved_at),
+    deniedReason: row.denied_reason,
+    deniedByUserId: row.denied_by_user_id,
+    settledAt: toNullableIsoString(row.settled_at),
+    version: Number(row.version),
+    createdByType: row.created_by_type,
+    createdByUserId: row.created_by_user_id,
+    createdAt: toIsoString(row.created_at),
+    updatedAt: toIsoString(row.updated_at),
+  };
+}
+
+export function toClaimAuditEntryDto(row: ClaimAuditRow): ClaimAuditEntryDto {
+  return {
+    id: row.id,
+    action: row.action,
+    actorType: row.actor_type,
+    actorUserId: row.actor_user_id,
+    actorApiKeyId: row.actor_api_key_id,
+    actorUserName: row.actor_user_name,
+    changes: parseJsonObject(row.changes_json),
+    createdAt: toIsoString(row.created_at),
+  };
+}
+
+export function toClaimDetailDto(
+  row: ClaimJoinedRow,
+  actorRole: UserRole,
+  historyRows: ClaimAuditRow[],
+  now: Date = new Date(),
+): ClaimDetailDto {
+  return {
+    ...toClaimSummaryDto(row, actorRole, now),
+    extractedText: row.extracted_text,
+    history: historyRows.map(toClaimAuditEntryDto),
+    approvals: [],
+    payments: [],
+    comments: [],
+    activeViewers: [],
+  };
+}

@@ -1,0 +1,818 @@
+import { zodResolver } from '@hookform/resolvers/zod';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useState } from 'react';
+import { useForm } from 'react-hook-form';
+import { Link, useParams } from 'react-router';
+import { z } from 'zod';
+import { useAuth } from '../context/AuthContext';
+import { ApiError, apiFetch, apiFetchBlob } from '../lib/api';
+import {
+  CLAIM_STATUS_LABELS,
+  CLAIM_STATUS_STYLES,
+  EXTRACTION_STATUS_LABELS,
+  EXTRACTION_STATUS_STYLES,
+  formatConfidenceMeta,
+  formatDateTimeInTz,
+  formatFileSize,
+  TYPE_OF_LOSS_LABELS,
+  TYPE_OF_LOSS_OPTIONS,
+} from '../lib/claims';
+import { formatCurrencyAmount } from '../lib/timezones';
+import type {
+  ClaimDetailDto,
+  ExtractedFieldResult,
+  PaginatedPoliciesResponse,
+  PolicyDto,
+  TypeOfLoss,
+} from '../types/api';
+
+const MONEY_OR_EMPTY_RE = /^$|^\d+(?:\.\d{1,2})?$/;
+const DATE_OR_EMPTY_RE = /^$|^\d{4}-\d{2}-\d{2}$/;
+
+const claimReviewFormSchema = z.object({
+  policyNumberValue: z.string().max(64),
+  policyholderNameValue: z.string().max(200),
+  incidentDate: z.string().regex(DATE_OR_EMPTY_RE, 'Use YYYY-MM-DD format or leave blank'),
+  typeOfLoss: z.union([
+    z.literal(''),
+    z.enum(['WATER_DAMAGE', 'FIRE', 'THEFT', 'STORM', 'ACCIDENTAL_DAMAGE', 'OTHER']),
+  ]),
+  amountClaimed: z
+    .string()
+    .trim()
+    .regex(MONEY_OR_EMPTY_RE, 'Enter a valid non-negative amount (up to 2 decimal places)'),
+  description: z.string().max(10000),
+});
+
+type ClaimReviewFormValues = z.infer<typeof claimReviewFormSchema>;
+
+function ConfidenceBadge<T>({ field }: { field: ExtractedFieldResult<T> | undefined }) {
+  const meta = formatConfidenceMeta(field);
+  if (!meta) return null;
+  return (
+    <span
+      title={meta.tooltip}
+      className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ${meta.className}`}
+    >
+      {meta.label}
+    </span>
+  );
+}
+
+export function ClaimDetailPage() {
+  const { id } = useParams<{ id: string }>();
+  const { user, organisation } = useAuth();
+  const queryClient = useQueryClient();
+
+  const [selectedPolicyId, setSelectedPolicyId] = useState<string | null>(null);
+  const [selectedPolicyPreview, setSelectedPolicyPreview] = useState<PolicyDto | null>(null);
+  const [policySearch, setPolicySearch] = useState('');
+  const [policyDirty, setPolicyDirty] = useState(false);
+
+  const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null);
+  const [pdfError, setPdfError] = useState<string | null>(null);
+  const [showRawText, setShowRawText] = useState(false);
+
+  const [saveMessage, setSaveMessage] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [conflictClaim, setConflictClaim] = useState<ClaimDetailDto | null>(null);
+  const [lastSyncedVersion, setLastSyncedVersion] = useState<number | null>(null);
+  const [extractionPendingApply, setExtractionPendingApply] = useState(false);
+
+  const currency = organisation?.currency ?? 'GBP';
+  const displayTz = user?.timezone ?? organisation?.timezone ?? 'Europe/London';
+  const canEditRole = user?.role === 'HANDLER' || user?.role === 'ADMIN';
+
+  const { data, isLoading, error, refetch } = useQuery({
+    queryKey: ['claim', id],
+    enabled: Boolean(id),
+    queryFn: () => apiFetch<{ claim: ClaimDetailDto }>(`/api/v1/claims/${id}`),
+    refetchInterval: (query) => {
+      const status = query.state.data?.claim.extractionStatus;
+      return status === 'PENDING' || status === 'PROCESSING' ? 1500 : false;
+    },
+  });
+
+  const claim = data?.claim ?? null;
+  const isEditableState =
+    claim !== null && (claim.status === 'REPORTED' || claim.status === 'INFORMATION_REQUESTED');
+  const canEdit = canEditRole && isEditableState;
+
+  const {
+    register,
+    handleSubmit,
+    reset,
+    formState: { errors, isDirty },
+  } = useForm<ClaimReviewFormValues>({
+    resolver: zodResolver(claimReviewFormSchema),
+    defaultValues: {
+      policyNumberValue: '',
+      policyholderNameValue: '',
+      incidentDate: '',
+      typeOfLoss: '',
+      amountClaimed: '',
+      description: '',
+    },
+  });
+
+  const hydrateFormFromClaim = (c: ClaimDetailDto) => {
+    reset({
+      policyNumberValue: c.policyNumberValue ?? '',
+      policyholderNameValue: c.policyholderNameValue ?? '',
+      incidentDate: c.incidentDate ?? '',
+      typeOfLoss: c.typeOfLoss ?? '',
+      amountClaimed: c.amountClaimed ?? '',
+      description: c.description ?? '',
+    });
+    setSelectedPolicyId(c.policyId);
+    setSelectedPolicyPreview(c.policy);
+    setPolicyDirty(false);
+    setLastSyncedVersion(c.version);
+    setExtractionPendingApply(false);
+    setConflictClaim(null);
+  };
+
+  useEffect(() => {
+    if (!claim) return;
+    if (lastSyncedVersion === null) {
+      hydrateFormFromClaim(claim);
+      return;
+    }
+    if (claim.version !== lastSyncedVersion) {
+      if (!isDirty && !policyDirty) {
+        hydrateFormFromClaim(claim);
+      } else {
+        setExtractionPendingApply(true);
+      }
+    }
+  }, [claim, lastSyncedVersion, isDirty, policyDirty]);
+
+  // Authenticated PDF blob preview
+  useEffect(() => {
+    if (!id || !claim) return;
+    const controller = new AbortController();
+    let objectUrl: string | null = null;
+    setPdfError(null);
+
+    void apiFetchBlob(`/api/v1/claims/${id}/document`, { signal: controller.signal })
+      .then((blob) => {
+        objectUrl = URL.createObjectURL(blob);
+        setPdfBlobUrl(objectUrl);
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return;
+        setPdfError(err instanceof Error ? err.message : 'Unable to load source PDF.');
+      });
+
+    return () => {
+      controller.abort();
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+      }
+    };
+  }, [id, claim?.id]);
+
+  // Policy search query for linking (when editable)
+  const policySearchQuery = useQuery({
+    queryKey: ['policies-selector', policySearch.trim()],
+    enabled: canEdit,
+    queryFn: () => {
+      const params = new URLSearchParams({ limit: '20' });
+      if (policySearch.trim()) params.set('q', policySearch.trim());
+      return apiFetch<PaginatedPoliciesResponse>(`/api/v1/policies?${params.toString()}`);
+    },
+  });
+
+  // Auto-suggest matching policy from extracted policyNumberValue when unlinked
+  const extractedPolicyNumber = claim?.policyNumberValue?.trim() ?? '';
+  const suggestedPolicyQuery = useQuery({
+    queryKey: ['policies-suggested', extractedPolicyNumber],
+    enabled: canEdit && !selectedPolicyId && extractedPolicyNumber.length >= 3,
+    queryFn: () => {
+      const params = new URLSearchParams({ q: extractedPolicyNumber, limit: '5' });
+      return apiFetch<PaginatedPoliciesResponse>(`/api/v1/policies?${params.toString()}`);
+    },
+  });
+
+  const suggestedPolicy =
+    suggestedPolicyQuery.data?.data.find(
+      (p) => p.policyNumber.toUpperCase() === extractedPolicyNumber.toUpperCase(),
+    ) ?? suggestedPolicyQuery.data?.data[0] ?? null;
+
+  const patchMutation = useMutation({
+    mutationFn: (values: ClaimReviewFormValues) => {
+      if (!claim) throw new Error('Claim not loaded');
+      return apiFetch<{ claim: ClaimDetailDto }>(`/api/v1/claims/${claim.id}`, {
+        method: 'PATCH',
+        body: {
+          expectedVersion: claim.version,
+          policyId: selectedPolicyId,
+          policyNumberValue: values.policyNumberValue.trim() || null,
+          policyholderNameValue: values.policyholderNameValue.trim() || null,
+          incidentDate: values.incidentDate.trim() || null,
+          typeOfLoss: (values.typeOfLoss || null) as TypeOfLoss | null,
+          amountClaimed: values.amountClaimed.trim() || null,
+          description: values.description.trim() || null,
+        },
+      });
+    },
+    onSuccess: (res) => {
+      setSaveError(null);
+      setConflictClaim(null);
+      setSaveMessage('Claim changes saved.');
+      queryClient.setQueryData(['claim', id], res);
+      hydrateFormFromClaim(res.claim);
+      void queryClient.invalidateQueries({ queryKey: ['claims'] });
+    },
+    onError: (err) => {
+      setSaveMessage(null);
+      if (err instanceof ApiError && err.status === 409 && err.code === 'VERSION_CONFLICT') {
+        setConflictClaim(err.currentClaim ?? null);
+        setSaveError(err.message);
+        return;
+      }
+      setSaveError(err instanceof ApiError ? err.message : 'Failed to save claim changes.');
+    },
+  });
+
+  const handleDownloadPdf = () => {
+    if (!pdfBlobUrl || !claim) return;
+    const link = document.createElement('a');
+    link.href = pdfBlobUrl;
+    link.download = claim.sourcePdfFilename;
+    link.click();
+  };
+
+  if (isLoading) {
+    return (
+      <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">
+        Loading claim details…
+      </div>
+    );
+  }
+
+  if (error || !claim) {
+    return (
+      <div className="space-y-4">
+        <Link to="/claims" className="text-sm font-medium text-slate-600 hover:text-slate-900">
+          ← Back to Claims
+        </Link>
+        <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-6 text-sm text-red-700">
+          {error instanceof ApiError && error.status === 404
+            ? 'Claim not found or you do not have permission to view it.'
+            : error instanceof Error
+              ? error.message
+              : 'Unable to load claim.'}
+        </div>
+      </div>
+    );
+  }
+
+  const hasNoEmbeddedText = claim.extractedFields?.warnings.includes('NO_EMBEDDED_TEXT') ?? false;
+  const activePolicyCard = selectedPolicyPreview ?? claim.policy;
+  const policyOptions = policySearchQuery.data?.data ?? [];
+
+  return (
+    <div className="space-y-6">
+      {/* Header Bar */}
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <Link to="/claims" className="text-xs font-medium text-slate-500 hover:text-slate-900">
+            ← Back to Claims
+          </Link>
+          <div className="mt-1 flex flex-wrap items-center gap-2.5">
+            <h1 className="font-mono text-2xl font-bold tracking-tight text-slate-900">
+              {claim.claimReference}
+            </h1>
+            <span
+              className={`inline-flex rounded-full border px-2.5 py-0.5 text-xs font-semibold ${CLAIM_STATUS_STYLES[claim.status]}`}
+            >
+              {CLAIM_STATUS_LABELS[claim.status]}
+            </span>
+            <span
+              className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-semibold ${EXTRACTION_STATUS_STYLES[claim.extractionStatus]}`}
+            >
+              {EXTRACTION_STATUS_LABELS[claim.extractionStatus]}
+            </span>
+            {claim.isOverdue && (
+              <span className="inline-flex rounded-full bg-rose-100 px-2.5 py-0.5 text-xs font-bold text-rose-800 uppercase">
+                Acknowledgement Overdue
+              </span>
+            )}
+            <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-600">
+              v{claim.version}
+            </span>
+          </div>
+          <p className="mt-1 text-xs text-slate-500">
+            Received {formatDateTimeInTz(claim.receivedAt, displayTz)} • SLA deadline{' '}
+            {formatDateTimeInTz(claim.acknowledgementDeadlineAt, displayTz)} • {claim.sourcePdfFilename} (
+            {formatFileSize(claim.sourcePdfSizeBytes)})
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {pdfBlobUrl && (
+            <>
+              <a
+                href={pdfBlobUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Open PDF
+              </a>
+              <button
+                type="button"
+                onClick={handleDownloadPdf}
+                className="cursor-pointer rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Download PDF
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Extraction Status Banners */}
+      {(claim.extractionStatus === 'PENDING' || claim.extractionStatus === 'PROCESSING') && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-4 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900"
+        >
+          <span>
+            Local PDF extraction is currently{' '}
+            <strong>{claim.extractionStatus === 'PENDING' ? 'queued' : 'running'}</strong>. Extracted fields and
+            confidence scores will appear automatically when ready.
+          </span>
+        </div>
+      )}
+
+      {extractionPendingApply && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-3 text-sm text-indigo-900"
+        >
+          <span>A newer version of this claim (v{claim.version}) is available.</span>
+          <button
+            type="button"
+            onClick={() => hydrateFormFromClaim(claim)}
+            className="cursor-pointer rounded-md bg-indigo-900 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-800"
+          >
+            Load Latest Values
+          </button>
+        </div>
+      )}
+
+      {hasNoEmbeddedText && (
+        <div
+          role="alert"
+          className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900"
+        >
+          <strong>Scanned or image-only PDF detected (NO_EMBEDDED_TEXT):</strong> No embedded text was found in this
+          document. Review the PDF preview on the left and enter claim details manually.
+        </div>
+      )}
+
+      {claim.extractionStatus === 'FAILED' && (
+        <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
+          <strong>Automatic extraction failed:</strong> {claim.extractionError ?? 'Unable to read PDF text.'} You can
+          still enter the claim details manually below.
+        </div>
+      )}
+
+      {/* 409 Optimistic Concurrency Banner */}
+      {conflictClaim && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900"
+        >
+          <div>
+            <strong>Version conflict detected:</strong> Another user updated this claim to v{conflictClaim.version}.
+            Reload the latest changes before saving.
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              queryClient.setQueryData(['claim', id], { claim: conflictClaim });
+              hydrateFormFromClaim(conflictClaim);
+            }}
+            className="cursor-pointer rounded-md bg-amber-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-800"
+          >
+            Reload Latest Changes
+          </button>
+        </div>
+      )}
+
+      {/* Main Two-Column Review Workspace */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+        {/* Left Column: Source PDF Preview & Raw Extracted Text */}
+        <section className="space-y-4 lg:col-span-5" aria-label="Source PDF Document">
+          <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
+            <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-4 py-2.5">
+              <h2 className="text-sm font-semibold text-slate-900">Source PDF</h2>
+              <span className="text-xs text-slate-500">
+                {claim.extractedFields?.meta.pageCount
+                  ? `${claim.extractedFields.meta.pageCount} page(s)`
+                  : 'PDF'}
+              </span>
+            </div>
+
+            {pdfError ? (
+              <div className="p-6 text-sm text-red-700">{pdfError}</div>
+            ) : pdfBlobUrl ? (
+              <iframe
+                title={`PDF preview for ${claim.claimReference}`}
+                src={pdfBlobUrl}
+                className="h-[560px] w-full bg-slate-100"
+              />
+            ) : (
+              <div className="flex h-[560px] items-center justify-center text-sm text-slate-500">
+                Loading PDF preview…
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-2xs">
+            <button
+              type="button"
+              onClick={() => setShowRawText((prev) => !prev)}
+              className="flex w-full cursor-pointer items-center justify-between text-left text-xs font-semibold text-slate-700"
+            >
+              <span>Raw Extracted Text ({claim.extractedText ? `${claim.extractedText.length} chars` : 'none'})</span>
+              <span className="text-slate-400">{showRawText ? 'Hide' : 'Show'}</span>
+            </button>
+            {showRawText && (
+              <pre className="mt-3 max-h-56 overflow-auto rounded-lg bg-slate-50 p-3 font-mono text-xs whitespace-pre-wrap text-slate-700">
+                {claim.extractedText && claim.extractedText.length > 0
+                  ? claim.extractedText
+                  : '(No embedded text extracted)'}
+              </pre>
+            )}
+          </div>
+        </section>
+
+        {/* Right Column: Policy Link & Editable Extracted Fields */}
+        <section className="space-y-6 lg:col-span-7" aria-label="Claim Review Form">
+          {/* Policy Link Card */}
+          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900">Linked Policy</h2>
+                <p className="text-xs text-slate-500">
+                  {canEdit
+                    ? 'Link or change the policy while the claim is Reported or Information Requested.'
+                    : 'Policy link is locked in the current state or for your role.'}
+                </p>
+              </div>
+              {canEdit && selectedPolicyId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedPolicyId(null);
+                    setSelectedPolicyPreview(null);
+                    setPolicyDirty(true);
+                  }}
+                  className="cursor-pointer rounded-md border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                >
+                  Unlink Policy
+                </button>
+              )}
+            </div>
+
+            {activePolicyCard ? (
+              <dl className="mt-4 grid grid-cols-2 gap-3 rounded-lg border border-emerald-200 bg-emerald-50/50 p-3.5 text-xs sm:grid-cols-3">
+                <div>
+                  <dt className="text-slate-500">Policy Number</dt>
+                  <dd className="mt-0.5 font-mono font-semibold text-slate-900">
+                    {activePolicyCard.policyNumber}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-slate-500">Policyholder</dt>
+                  <dd className="mt-0.5 font-medium text-slate-900">{activePolicyCard.policyholderName}</dd>
+                </div>
+                <div>
+                  <dt className="text-slate-500">Date of Birth</dt>
+                  <dd className="mt-0.5 font-mono text-slate-900">
+                    {activePolicyCard.policyholderDob ?? (
+                      <span title="Write-only for Handler role" className="text-slate-500">
+                        {activePolicyCard.policyholderDobMasked}
+                      </span>
+                    )}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-slate-500">Cover Type</dt>
+                  <dd className="mt-0.5 font-semibold text-slate-800">{activePolicyCard.coverType}</dd>
+                </div>
+                <div>
+                  <dt className="text-slate-500">Policy Excess</dt>
+                  <dd className="mt-0.5 font-semibold text-slate-800">
+                    {formatCurrencyAmount(activePolicyCard.excessAmount, currency)}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-slate-500">Link Status</dt>
+                  <dd className="mt-0.5 font-semibold text-emerald-700">
+                    {selectedPolicyId === claim.policyId ? 'Saved' : 'Pending save'}
+                  </dd>
+                </div>
+              </dl>
+            ) : (
+              <div className="mt-3 rounded-lg border border-dashed border-slate-300 bg-slate-50 px-3.5 py-3 text-xs text-slate-600">
+                No policy linked yet. A linked policy is required before acknowledging this claim.
+              </div>
+            )}
+
+            {/* One-click suggested match based on extracted policy number */}
+            {canEdit && !selectedPolicyId && suggestedPolicy && (
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-200 bg-sky-50 px-3.5 py-2.5 text-xs text-sky-900">
+                <span>
+                  Suggested policy match:{' '}
+                  <strong className="font-mono">{suggestedPolicy.policyNumber}</strong> —{' '}
+                  {suggestedPolicy.policyholderName} ({suggestedPolicy.coverType}, excess{' '}
+                  {formatCurrencyAmount(suggestedPolicy.excessAmount, currency)})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedPolicyId(suggestedPolicy.id);
+                    setSelectedPolicyPreview(suggestedPolicy);
+                    setPolicyDirty(true);
+                  }}
+                  className="cursor-pointer rounded-md bg-sky-900 px-2.5 py-1 font-semibold text-white hover:bg-sky-800"
+                >
+                  Select Match
+                </button>
+              </div>
+            )}
+
+            {canEdit && (
+              <div className="mt-4 space-y-2">
+                <label htmlFor="claim-policy-search" className="block text-xs font-medium text-slate-700">
+                  Search &amp; select policy in organisation
+                </label>
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <input
+                    id="claim-policy-search"
+                    type="search"
+                    value={policySearch}
+                    onChange={(e) => setPolicySearch(e.target.value)}
+                    placeholder="Filter policies by number or name…"
+                    className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm sm:max-w-xs"
+                  />
+                  <select
+                    aria-label="Select linked policy"
+                    value={selectedPolicyId ?? ''}
+                    onChange={(e) => {
+                      const nextId = e.target.value || null;
+                      setSelectedPolicyId(nextId);
+                      const found = policyOptions.find((p) => p.id === nextId) ?? null;
+                      setSelectedPolicyPreview(found);
+                      setPolicyDirty(true);
+                    }}
+                    className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
+                  >
+                    <option value="">— No linked policy —</option>
+                    {activePolicyCard &&
+                      !policyOptions.some((p) => p.id === activePolicyCard.id) && (
+                        <option value={activePolicyCard.id}>
+                          {activePolicyCard.policyNumber} — {activePolicyCard.policyholderName} (
+                          {activePolicyCard.coverType})
+                        </option>
+                      )}
+                    {policyOptions.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.policyNumber} — {p.policyholderName} ({p.coverType}, excess{' '}
+                        {formatCurrencyAmount(p.excessAmount, currency)})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Extracted Fields Form */}
+          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
+            <div className="mb-4 flex items-center justify-between">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900">Extracted Claim Details</h2>
+                <p className="text-xs text-slate-500">
+                  Verify extracted fields against the source PDF. Low or inferred confidence fields are highlighted.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void refetch()}
+                className="cursor-pointer rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
+              >
+                Refresh
+              </button>
+            </div>
+
+            {saveMessage && (
+              <div
+                role="status"
+                className="mb-4 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800"
+              >
+                {saveMessage}
+              </div>
+            )}
+            {saveError && !conflictClaim && (
+              <div
+                role="alert"
+                className="mb-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700"
+              >
+                {saveError}
+              </div>
+            )}
+
+            <form
+              onSubmit={(e) =>
+                void handleSubmit((values) => {
+                  setSaveError(null);
+                  setSaveMessage(null);
+                  patchMutation.mutate(values);
+                })(e)
+              }
+              className="space-y-4"
+              noValidate
+            >
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="claim-policy-number" className="text-xs font-medium text-slate-700">
+                      Extracted Policy Number
+                    </label>
+                    <ConfidenceBadge field={claim.extractedFields?.policyNumber} />
+                  </div>
+                  <input
+                    id="claim-policy-number"
+                    type="text"
+                    disabled={!canEdit}
+                    placeholder="e.g. HH-3318402"
+                    className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm disabled:bg-slate-50 disabled:text-slate-600"
+                    {...register('policyNumberValue')}
+                  />
+                  {errors.policyNumberValue && (
+                    <p className="mt-1 text-xs text-red-600">{errors.policyNumberValue.message}</p>
+                  )}
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="claim-policyholder-name" className="text-xs font-medium text-slate-700">
+                      Policyholder Name
+                    </label>
+                    <ConfidenceBadge field={claim.extractedFields?.policyholderName} />
+                  </div>
+                  <input
+                    id="claim-policyholder-name"
+                    type="text"
+                    disabled={!canEdit}
+                    placeholder="Full name"
+                    className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-50 disabled:text-slate-600"
+                    {...register('policyholderNameValue')}
+                  />
+                  {errors.policyholderNameValue && (
+                    <p className="mt-1 text-xs text-red-600">{errors.policyholderNameValue.message}</p>
+                  )}
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="claim-incident-date" className="text-xs font-medium text-slate-700">
+                      Date of Incident
+                    </label>
+                    <ConfidenceBadge field={claim.extractedFields?.dateOfIncident} />
+                  </div>
+                  <input
+                    id="claim-incident-date"
+                    type="date"
+                    disabled={!canEdit}
+                    className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-50 disabled:text-slate-600"
+                    {...register('incidentDate')}
+                  />
+                  {errors.incidentDate && (
+                    <p className="mt-1 text-xs text-red-600">{errors.incidentDate.message}</p>
+                  )}
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="claim-type-of-loss" className="text-xs font-medium text-slate-700">
+                      Type of Loss
+                    </label>
+                    <ConfidenceBadge field={claim.extractedFields?.typeOfLoss} />
+                  </div>
+                  <select
+                    id="claim-type-of-loss"
+                    disabled={!canEdit}
+                    className="mt-1 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm disabled:bg-slate-50 disabled:text-slate-600"
+                    {...register('typeOfLoss')}
+                  >
+                    <option value="">— Select type of loss —</option>
+                    {TYPE_OF_LOSS_OPTIONS.map((opt) => (
+                      <option key={opt} value={opt}>
+                        {TYPE_OF_LOSS_LABELS[opt]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="sm:col-span-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="claim-amount-claimed" className="text-xs font-medium text-slate-700">
+                      Amount Claimed ({currency})
+                    </label>
+                    <ConfidenceBadge field={claim.extractedFields?.amountClaimed} />
+                  </div>
+                  <input
+                    id="claim-amount-claimed"
+                    type="text"
+                    inputMode="decimal"
+                    disabled={!canEdit}
+                    placeholder="0.00"
+                    className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-50 disabled:text-slate-600"
+                    {...register('amountClaimed')}
+                  />
+                  {errors.amountClaimed && (
+                    <p className="mt-1 text-xs text-red-600">{errors.amountClaimed.message}</p>
+                  )}
+                </div>
+
+                <div className="sm:col-span-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="claim-description" className="text-xs font-medium text-slate-700">
+                      Incident Description
+                    </label>
+                    <ConfidenceBadge field={claim.extractedFields?.description} />
+                  </div>
+                  <textarea
+                    id="claim-description"
+                    rows={4}
+                    disabled={!canEdit}
+                    placeholder="Summary of what happened…"
+                    className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-50 disabled:text-slate-600"
+                    {...register('description')}
+                  />
+                  {errors.description && (
+                    <p className="mt-1 text-xs text-red-600">{errors.description.message}</p>
+                  )}
+                </div>
+              </div>
+
+              {canEdit && (
+                <div className="flex items-center justify-end gap-2 border-t border-slate-100 pt-4">
+                  <button
+                    type="button"
+                    onClick={() => hydrateFormFromClaim(claim)}
+                    disabled={(!isDirty && !policyDirty) || patchMutation.isPending}
+                    className="cursor-pointer rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    Reset
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={(!isDirty && !policyDirty) || patchMutation.isPending}
+                    className="cursor-pointer rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {patchMutation.isPending ? 'Saving…' : 'Save Claim Review'}
+                  </button>
+                </div>
+              )}
+            </form>
+          </div>
+
+          {/* Claim Activity History */}
+          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
+            <h2 className="text-sm font-semibold text-slate-900">Claim Activity History</h2>
+            {claim.history.length === 0 ? (
+              <p className="mt-2 text-xs text-slate-500">No activity recorded yet.</p>
+            ) : (
+              <ul className="mt-3 divide-y divide-slate-100 text-xs">
+                {claim.history.map((entry) => (
+                  <li key={entry.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                    <div>
+                      <span className="font-mono font-semibold text-slate-800">{entry.action}</span>
+                      <span className="ml-2 text-slate-500">
+                        by{' '}
+                        {entry.actorType === 'SYSTEM'
+                          ? 'System (PDF Worker)'
+                          : (entry.actorUserName ?? entry.actorType)}
+                      </span>
+                    </div>
+                    <span className="text-slate-400">
+                      {formatDateTimeInTz(entry.createdAt, displayTz)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}

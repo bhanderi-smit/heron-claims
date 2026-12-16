@@ -1,6 +1,7 @@
 import http from 'node:http';
 import { getEnv } from '../config/env.js';
 import { closeDbPool, getDbPool } from '../infra/db.js';
+import { closeQueues } from '../infra/queues.js';
 import { closeRedisClient, getRedisClient } from '../infra/redis.js';
 import { closeS3Client, getS3Client } from '../infra/s3.js';
 import { createApp } from './app.js';
@@ -30,7 +31,7 @@ async function shutdown(signal: string): Promise<void> {
     server.close(() => resolve());
   });
 
-  await Promise.allSettled([closeDbPool(), closeRedisClient()]);
+  await Promise.allSettled([closeQueues(), closeDbPool(), closeRedisClient()]);
   closeS3Client();
   process.exit(0);
 }

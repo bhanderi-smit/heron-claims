@@ -1,11 +1,13 @@
 import cors from 'cors';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import helmet from 'helmet';
+import multer from 'multer';
 import { ZodError } from 'zod';
 import { getEnv } from '../config/env.js';
 import { checkReadiness } from '../infra/health.js';
 import { AppError } from './errors.js';
 import { createAuthRouter } from './routes/auth.js';
+import { createClaimsRouter } from './routes/claims.js';
 import { createOrganisationRouter } from './routes/organisation.js';
 import { createPoliciesRouter } from './routes/policies.js';
 import { createUsersRouter } from './routes/users.js';
@@ -32,7 +34,14 @@ export function createApp(): Express {
         },
         methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
         allowedHeaders: ['Authorization', 'Content-Type'],
-        exposedHeaders: ['X-Instance-Id', 'X-RateLimit-Limit', 'X-RateLimit-Remaining', 'X-RateLimit-Reset', 'Retry-After'],
+        exposedHeaders: [
+          'X-Instance-Id',
+          'X-RateLimit-Limit',
+          'X-RateLimit-Remaining',
+          'X-RateLimit-Reset',
+          'Retry-After',
+          'Content-Disposition',
+        ],
       }),
     );
   }
@@ -61,6 +70,7 @@ export function createApp(): Express {
   app.use('/api/v1/organisation', createOrganisationRouter());
   app.use('/api/v1/users', createUsersRouter());
   app.use('/api/v1/policies', createPoliciesRouter());
+  app.use('/api/v1/claims', createClaimsRouter());
 
   app.use((_req: Request, res: Response) => {
     res.status(404).json({
@@ -72,13 +82,41 @@ export function createApp(): Express {
   });
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof multer.MulterError) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        res.status(413).json({
+          error: {
+            code: 'FILE_TOO_LARGE',
+            message: 'PDF file exceeds the maximum allowed size of 10 MB',
+          },
+        });
+        return;
+      }
+      res.status(400).json({
+        error: {
+          code: 'INVALID_UPLOAD',
+          message: err.message,
+        },
+      });
+      return;
+    }
+
     if (err instanceof AppError) {
+      const conflictClaim =
+        err.code === 'VERSION_CONFLICT' &&
+        err.details &&
+        typeof err.details === 'object' &&
+        'currentClaim' in err.details
+          ? (err.details as { currentClaim: unknown }).currentClaim
+          : undefined;
+
       res.status(err.statusCode).json({
         error: {
           code: err.code,
           message: err.message,
           ...(err.details !== undefined ? { details: err.details } : {}),
         },
+        ...(conflictClaim !== undefined ? { currentClaim: conflictClaim } : {}),
       });
       return;
     }

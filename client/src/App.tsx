@@ -107,7 +107,17 @@ export function HomeView() {
         </p>
       </div>
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <Link
+          to="/claims"
+          className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs transition hover:border-slate-300"
+        >
+          <div className="text-sm font-semibold text-slate-900">Claims Workspace</div>
+          <p className="mt-1 text-xs text-slate-600">
+            Upload PDF claims, inspect local extraction confidence scores, and link policies.
+          </p>
+        </Link>
+
         <Link
           to="/policies"
           className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs transition hover:border-slate-300"
@@ -143,21 +153,6 @@ export function HomeView() {
         )}
       </div>
 
-      <StatusCard />
-    </div>
-  );
-}
-
-export function ClaimsPlaceholderView() {
-  return (
-    <div className="flex flex-col gap-6">
-      <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-2xs">
-        <h1 className="text-2xl font-bold tracking-tight text-slate-900">Claims Workspace</h1>
-        <p className="mt-1 text-sm text-slate-600">
-          Claim PDF upload, local extraction, approval rules, and workflow transitions will be enabled in Milestones
-          M3–M5.
-        </p>
-      </section>
       <StatusCard />
     </div>
   );

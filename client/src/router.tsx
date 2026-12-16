@@ -1,7 +1,9 @@
 import { createBrowserRouter } from 'react-router';
-import { ClaimsPlaceholderView, HomeView } from './App';
+import { HomeView } from './App';
 import { AppShell } from './components/AppShell';
 import { RequireAuth, RequireRole } from './components/RouteGuards';
+import { ClaimDetailPage } from './pages/ClaimDetailPage';
+import { ClaimsListPage } from './pages/ClaimsListPage';
 import { LoginPage } from './pages/LoginPage';
 import { OrgSettingsPage } from './pages/OrgSettingsPage';
 import { PoliciesPage } from './pages/PoliciesPage';
@@ -29,8 +31,12 @@ export const router = createBrowserRouter([
         element: <PoliciesPage />,
       },
       {
-        path: 'claims/*',
-        element: <ClaimsPlaceholderView />,
+        path: 'claims',
+        element: <ClaimsListPage />,
+      },
+      {
+        path: 'claims/:id',
+        element: <ClaimDetailPage />,
       },
       {
         path: 'admin/users',

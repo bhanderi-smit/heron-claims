@@ -311,3 +311,106 @@ export const listPoliciesQuerySchema = z.object({
     .transform((v) => (v && v.length > 0 ? v : undefined)),
   limit: z.coerce.number().int().min(1).max(100).default(25),
 });
+
+// -----------------------------------------------------------------------------
+// M3 Request Schemas (Claims List, Review & Policy Link)
+// -----------------------------------------------------------------------------
+
+const CLAIM_SORT_FIELDS = ['receivedAt', 'amountClaimed', 'acknowledgementDeadlineAt'] as const;
+const SORT_DIRECTIONS = ['asc', 'desc'] as const;
+
+export const listClaimsQuerySchema = z.object({
+  status: claimStatusSchema.optional(),
+  typeOfLoss: typeOfLossSchema.optional(),
+  policyId: uuidV7Schema.optional(),
+  extractionStatus: extractionStatusSchema.optional(),
+  overdueOnly: z
+    .enum(['true', 'false'])
+    .optional()
+    .transform((v) => (v === undefined ? undefined : v === 'true')),
+  q: z
+    .string()
+    .trim()
+    .max(200)
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : undefined)),
+  sortBy: z.enum(CLAIM_SORT_FIELDS).default('receivedAt'),
+  sortDir: z.enum(SORT_DIRECTIONS).default('desc'),
+  cursor: z
+    .string()
+    .trim()
+    .max(256)
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : undefined)),
+  limit: z.coerce.number().int().min(1).max(100).default(25),
+});
+
+function nullableTrimmedString(maxLen: number) {
+  return z
+    .union([z.string().max(maxLen), z.null()])
+    .transform((val) => {
+      if (val === null) return null;
+      const trimmed = val.trim();
+      return trimmed.length === 0 ? null : trimmed;
+    });
+}
+
+const nullableIsoDateSchema = z
+  .union([z.string(), z.null()])
+  .transform((val, ctx): string | null => {
+    if (val === null) return null;
+    const trimmed = val.trim();
+    if (trimmed === '') return null;
+    const parsed = isoDateSchema.safeParse(trimmed);
+    if (!parsed.success) {
+      for (const issue of parsed.error.issues) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: issue.message,
+        });
+      }
+      return z.NEVER;
+    }
+    return parsed.data;
+  });
+
+const nullableNonNegativeMoneySchema = z
+  .union([z.string(), z.number(), z.null()])
+  .transform((val, ctx): string | null => {
+    if (val === null) return null;
+    if (typeof val === 'string' && val.trim() === '') return null;
+    const parsed = nonNegativeMoneySchema.safeParse(val);
+    if (!parsed.success) {
+      for (const issue of parsed.error.issues) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: issue.message,
+        });
+      }
+      return z.NEVER;
+    }
+    return parsed.data;
+  });
+
+export const patchClaimSchema = z
+  .object({
+    expectedVersion: z.number().int().min(1, 'expectedVersion must be a positive integer'),
+    policyId: uuidV7Schema.nullable().optional(),
+    policyNumberValue: nullableTrimmedString(64).optional(),
+    policyholderNameValue: nullableTrimmedString(200).optional(),
+    incidentDate: nullableIsoDateSchema.optional(),
+    typeOfLoss: typeOfLossSchema.nullable().optional(),
+    amountClaimed: nullableNonNegativeMoneySchema.optional(),
+    description: nullableTrimmedString(10000).optional(),
+  })
+  .refine(
+    (data) =>
+      data.policyId !== undefined ||
+      data.policyNumberValue !== undefined ||
+      data.policyholderNameValue !== undefined ||
+      data.incidentDate !== undefined ||
+      data.typeOfLoss !== undefined ||
+      data.amountClaimed !== undefined ||
+      data.description !== undefined,
+    { message: 'At least one editable claim field must be provided' },
+  );

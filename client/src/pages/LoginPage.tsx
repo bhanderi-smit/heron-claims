@@ -1,7 +1,7 @@
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useState } from 'react';
 import { useForm } from 'react-hook-form';
-import { Navigate, useLocation, useNavigate } from 'react-router';
+import { Navigate, useNavigate } from 'react-router';
 import { z } from 'zod';
 import { useAuth } from '../context/AuthContext';
 import { ApiError } from '../lib/api';
@@ -16,13 +16,7 @@ type LoginFormValues = z.infer<typeof loginFormSchema>;
 export function LoginPage() {
   const { user, login } = useAuth();
   const navigate = useNavigate();
-  const location = useLocation();
   const [serverError, setServerError] = useState<string | null>(null);
-
-  const from =
-    (location.state as { from?: string } | null)?.from && (location.state as { from?: string }).from !== '/login'
-      ? (location.state as { from: string }).from
-      : '/policies';
 
   const {
     register,
@@ -34,14 +28,14 @@ export function LoginPage() {
   });
 
   if (user) {
-    return <Navigate to={from} replace />;
+    return <Navigate to="/" replace />;
   }
 
   const onSubmit = async (values: LoginFormValues) => {
     setServerError(null);
     try {
       await login(values.email, values.password);
-      void navigate(from, { replace: true });
+      void navigate('/', { replace: true });
     } catch (err) {
       if (err instanceof ApiError) {
         setServerError(err.message);

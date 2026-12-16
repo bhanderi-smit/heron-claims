@@ -1,0 +1,186 @@
+import { UnrecoverableError, Worker, type Job } from 'bullmq';
+import type { RowDataPacket } from 'mysql2/promise';
+import { writeAuditLog } from '../api/services/audit.js';
+import { extractClaimFromPdfBuffer } from '../domain/pdfExtractor.js';
+import { getDbPool } from '../infra/db.js';
+import { PDF_EXTRACTION_QUEUE, type PdfExtractionJobData } from '../infra/queues.js';
+import { getBullMqConnectionOptions } from '../infra/redis.js';
+import { getObjectBuffer } from '../infra/s3.js';
+
+interface ClaimExistsRow extends RowDataPacket {
+  id: string;
+}
+
+const PERMANENT_PDF_ERROR_NAMES = new Set([
+  'InvalidPDFException',
+  'MissingPDFException',
+  'PasswordException',
+  'FormatError',
+]);
+
+async function markExtractionFailed(
+  claimId: string,
+  organisationId: string,
+  errorMessage: string,
+): Promise<void> {
+  const pool = getDbPool();
+  await pool.execute(
+    `UPDATE claims
+     SET extraction_status = 'FAILED', extraction_error = ?, version = version + 1, updated_at = ?
+     WHERE id = ? AND organisation_id = ?`,
+    [errorMessage, new Date(), claimId, organisationId],
+  );
+  await writeAuditLog(pool, {
+    organisationId,
+    entityType: 'CLAIM',
+    entityId: claimId,
+    action: 'CLAIM_EXTRACTION_FAILED',
+    actorType: 'SYSTEM',
+    changes: {
+      before: { extractionStatus: 'PROCESSING' },
+      after: { extractionStatus: 'FAILED', error: errorMessage },
+    },
+  });
+}
+
+export async function processPdfExtractionJob(job: Job<PdfExtractionJobData>): Promise<void> {
+  const { claimId, organisationId, s3Key } = job.data;
+  const pool = getDbPool();
+
+  const [existingRows] = await pool.execute<ClaimExistsRow[]>(
+    `SELECT id FROM claims WHERE id = ? AND organisation_id = ? LIMIT 1`,
+    [claimId, organisationId],
+  );
+  if (!existingRows[0]) {
+    // Claim was deleted (e.g. test cleanup); skip safely without retrying
+    return;
+  }
+
+  await pool.execute(
+    `UPDATE claims
+     SET extraction_status = 'PROCESSING', extraction_error = NULL, updated_at = ?
+     WHERE id = ? AND organisation_id = ?`,
+    [new Date(), claimId, organisationId],
+  );
+
+  const pdfBuffer = await getObjectBuffer(s3Key);
+
+  let rawText: string;
+  let fields: Awaited<ReturnType<typeof extractClaimFromPdfBuffer>>['fields'];
+  try {
+    const extracted = await extractClaimFromPdfBuffer(pdfBuffer);
+    rawText = extracted.rawText;
+    fields = extracted.fields;
+  } catch (err) {
+    const errObj = err instanceof Error ? err : new Error('Failed to parse PDF document');
+    const message = errObj.message.slice(0, 1000);
+    if (PERMANENT_PDF_ERROR_NAMES.has(errObj.name) || /Invalid PDF/i.test(message)) {
+      await markExtractionFailed(claimId, organisationId, message);
+      throw new UnrecoverableError(message);
+    }
+    throw errObj;
+  }
+
+  const now = new Date();
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+
+    // Preserve any manual edits a Handler may have already saved while extraction was running (COALESCE)
+    await conn.execute(
+      `UPDATE claims
+       SET
+         extraction_status = 'COMPLETED',
+         extraction_error = NULL,
+         extracted_text = ?,
+         extracted_fields_json = ?,
+         policy_number_value = COALESCE(policy_number_value, ?),
+         policyholder_name_value = COALESCE(policyholder_name_value, ?),
+         incident_date = COALESCE(incident_date, ?),
+         type_of_loss = COALESCE(type_of_loss, ?),
+         amount_claimed = COALESCE(amount_claimed, ?),
+         description = COALESCE(description, ?),
+         version = version + 1,
+         updated_at = ?
+       WHERE id = ? AND organisation_id = ?`,
+      [
+        rawText,
+        JSON.stringify(fields),
+        fields.policyNumber.value,
+        fields.policyholderName.value,
+        fields.dateOfIncident.value,
+        fields.typeOfLoss.value,
+        fields.amountClaimed.value,
+        fields.description.value,
+        now,
+        claimId,
+        organisationId,
+      ],
+    );
+
+    await writeAuditLog(conn, {
+      organisationId,
+      entityType: 'CLAIM',
+      entityId: claimId,
+      action: 'CLAIM_EXTRACTION_COMPLETED',
+      actorType: 'SYSTEM',
+      changes: {
+        before: { extractionStatus: 'PROCESSING' },
+        after: {
+          extractionStatus: 'COMPLETED',
+          warnings: fields.warnings,
+          confidences: {
+            policyNumber: fields.policyNumber.confidence,
+            policyholderName: fields.policyholderName.confidence,
+            dateOfIncident: fields.dateOfIncident.confidence,
+            typeOfLoss: fields.typeOfLoss.confidence,
+            amountClaimed: fields.amountClaimed.confidence,
+            description: fields.description.confidence,
+          },
+        },
+      },
+    });
+
+    await conn.commit();
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
+export function createPdfExtractionWorker(instanceId: string): Worker<PdfExtractionJobData> {
+  const worker = new Worker<PdfExtractionJobData>(
+    PDF_EXTRACTION_QUEUE,
+    async (job) => {
+      await processPdfExtractionJob(job);
+    },
+    {
+      connection: getBullMqConnectionOptions(),
+      concurrency: 4,
+    },
+  );
+
+  worker.on('failed', (job, err) => {
+    const errorMessage = err?.message ? err.message.slice(0, 1000) : 'PDF extraction failed';
+    console.error(
+      `[${instanceId}] pdf-extraction job ${job?.id ?? 'unknown'} failed (attempt ${job?.attemptsMade ?? 0}): ${errorMessage}`,
+    );
+
+    if (!job || err instanceof UnrecoverableError) return;
+    const maxAttempts = job.opts.attempts ?? 1;
+    if (job.attemptsMade >= maxAttempts) {
+      const { claimId, organisationId } = job.data;
+      void markExtractionFailed(claimId, organisationId, errorMessage).catch((dbErr) => {
+        console.error(`[${instanceId}] Failed to persist extraction FAILED status:`, dbErr);
+      });
+    }
+  });
+
+  worker.on('error', (err) => {
+    console.error(`[${instanceId}] pdf-extraction worker error:`, err);
+  });
+
+  return worker;
+}

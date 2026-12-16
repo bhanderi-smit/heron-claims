@@ -31,3 +31,14 @@ export function notFound(code = 'NOT_FOUND', message = 'Resource not found'): Ap
 export function conflict(code: string, message: string, details?: unknown): AppError {
   return new AppError(409, code, message, details);
 }
+
+export function payloadTooLarge(
+  code = 'FILE_TOO_LARGE',
+  message = 'Uploaded file exceeds the maximum allowed size of 10 MB',
+): AppError {
+  return new AppError(413, code, message);
+}
+
+export function unprocessableEntity(code: string, message: string, details?: unknown): AppError {
+  return new AppError(422, code, message, details);
+}

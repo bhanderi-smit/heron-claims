@@ -1,21 +1,20 @@
 import http from 'node:http';
-import { Queue } from 'bullmq';
 import { getEnv } from '../config/env.js';
 import { closeDbPool, getDbPool } from '../infra/db.js';
 import { checkReadiness } from '../infra/health.js';
-import { closeRedisClient, getBullMqConnectionOptions, getRedisClient } from '../infra/redis.js';
+import { closeQueues } from '../infra/queues.js';
+import { closeRedisClient, getRedisClient } from '../infra/redis.js';
 import { closeS3Client, getS3Client } from '../infra/s3.js';
+import { createPdfExtractionWorker } from './pdfExtractionWorker.js';
 
 const env = getEnv();
 
-// Initialize backing clients and BullMQ queue connection handle (consumers registered in M3–M7)
+// Initialize backing clients and BullMQ consumers
 getDbPool();
 getRedisClient();
 getS3Client();
 
-const heartbeatQueue = new Queue('system-health', {
-  connection: getBullMqConnectionOptions(),
-});
+const pdfExtractionWorker = createPdfExtractionWorker(env.INSTANCE_ID);
 
 const healthServer = http.createServer((req, res) => {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -51,7 +50,9 @@ const healthServer = http.createServer((req, res) => {
 });
 
 healthServer.listen(env.WORKER_HEALTH_PORT, '0.0.0.0', () => {
-  console.log(`[${env.INSTANCE_ID}] Worker health server listening on port ${env.WORKER_HEALTH_PORT}`);
+  console.log(
+    `[${env.INSTANCE_ID}] Worker health server listening on port ${env.WORKER_HEALTH_PORT} (pdf-extraction worker active)`,
+  );
 });
 
 let shuttingDown = false;
@@ -65,7 +66,12 @@ async function shutdown(signal: string): Promise<void> {
     healthServer.close(() => resolve());
   });
 
-  await Promise.allSettled([heartbeatQueue.close(), closeDbPool(), closeRedisClient()]);
+  await Promise.allSettled([
+    pdfExtractionWorker.close(),
+    closeQueues(),
+    closeDbPool(),
+    closeRedisClient(),
+  ]);
   closeS3Client();
   process.exit(0);
 }
