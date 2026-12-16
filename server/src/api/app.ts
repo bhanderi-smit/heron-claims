@@ -2,16 +2,22 @@ import cors from 'cors';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import helmet from 'helmet';
 import multer from 'multer';
+import swaggerUi from 'swagger-ui-express';
 import { ZodError } from 'zod';
 import { getEnv } from '../config/env.js';
 import { checkReadiness } from '../infra/health.js';
 import { AppError } from './errors.js';
+import { getOpenApiDocument } from './openapi.js';
+import { createApiKeysRouter } from './routes/apiKeys.js';
 import { createApprovalRulesRouter } from './routes/approvalRules.js';
+import { createAuditLogsRouter } from './routes/auditLogs.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createClaimsRouter } from './routes/claims.js';
 import { createOrganisationRouter } from './routes/organisation.js';
 import { createPoliciesRouter } from './routes/policies.js';
+import { createPublicClaimsRouter } from './routes/publicClaims.js';
 import { createUsersRouter } from './routes/users.js';
+import { createWebhooksRouter } from './routes/webhooks.js';
 
 export function createApp(): Express {
   const env = getEnv();
@@ -66,12 +72,42 @@ export function createApp(): Express {
     res.status(result.ready ? 200 : 503).json(result.body);
   });
 
+  // OpenAPI 3.1 JSON spec & self-hosted Swagger UI (references relative /openapi.json via Nginx)
+  app.get('/openapi.json', (_req: Request, res: Response) => {
+    res.status(200).json(getOpenApiDocument());
+  });
+
+  app.use(
+    '/docs',
+    (_req: Request, res: Response, next: NextFunction) => {
+      res.setHeader(
+        'Content-Security-Policy',
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:",
+      );
+      next();
+    },
+    swaggerUi.serve,
+    swaggerUi.setup(null, {
+      swaggerOptions: {
+        url: '/openapi.json',
+        persistAuthorization: true,
+      },
+      customSiteTitle: 'Heron Claims — Public Partner API Docs',
+    }),
+  );
+
+  // Public Partner REST API (/public/v1/*)
+  app.use('/public/v1/claims', createPublicClaimsRouter());
+
   // App REST API (/api/v1/*)
   app.use('/api/v1/auth', createAuthRouter());
   app.use('/api/v1/organisation', createOrganisationRouter());
   app.use('/api/v1/users', createUsersRouter());
   app.use('/api/v1/policies', createPoliciesRouter());
   app.use('/api/v1/approval-rules', createApprovalRulesRouter());
+  app.use('/api/v1/api-keys', createApiKeysRouter());
+  app.use('/api/v1/webhooks', createWebhooksRouter());
+  app.use('/api/v1/audit-logs', createAuditLogsRouter());
   app.use('/api/v1/claims', createClaimsRouter());
 
   app.use((_req: Request, res: Response) => {

@@ -1,4 +1,4 @@
-import type { UserRole } from '../domain/enums.js';
+import type { ApiKeyAccessLevel, UserRole } from '../domain/enums.js';
 
 export interface AuthContext {
   userId: string;
@@ -9,10 +9,20 @@ export interface AuthContext {
   timezone: string;
 }
 
+export interface PublicApiAuthContext {
+  apiKeyId: string;
+  organisationId: string;
+  name: string;
+  keyPrefix: string;
+  accessLevel: ApiKeyAccessLevel;
+  rateLimitPerMin: number;
+}
+
 declare global {
   namespace Express {
     interface Request {
       auth?: AuthContext;
+      publicAuth?: PublicApiAuthContext;
     }
   }
 }

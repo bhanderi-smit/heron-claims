@@ -2,13 +2,16 @@ import { createBrowserRouter } from 'react-router';
 import { HomeView } from './App';
 import { AppShell } from './components/AppShell';
 import { RequireAuth, RequireRole } from './components/RouteGuards';
+import { ApiKeysPage } from './pages/ApiKeysPage';
 import { ApprovalRulesPage } from './pages/ApprovalRulesPage';
+import { AuditLogsPage } from './pages/AuditLogsPage';
 import { ClaimDetailPage } from './pages/ClaimDetailPage';
 import { ClaimsListPage } from './pages/ClaimsListPage';
 import { LoginPage } from './pages/LoginPage';
 import { OrgSettingsPage } from './pages/OrgSettingsPage';
 import { PoliciesPage } from './pages/PoliciesPage';
 import { UsersPage } from './pages/UsersPage';
+import { WebhooksPage } from './pages/WebhooksPage';
 
 export const router = createBrowserRouter([
   {
@@ -44,6 +47,30 @@ export const router = createBrowserRouter([
         element: (
           <RequireRole roles={['ADMIN']}>
             <ApprovalRulesPage />
+          </RequireRole>
+        ),
+      },
+      {
+        path: 'admin/api-keys',
+        element: (
+          <RequireRole roles={['ADMIN']}>
+            <ApiKeysPage />
+          </RequireRole>
+        ),
+      },
+      {
+        path: 'admin/webhooks',
+        element: (
+          <RequireRole roles={['ADMIN']}>
+            <WebhooksPage />
+          </RequireRole>
+        ),
+      },
+      {
+        path: 'admin/audit-logs',
+        element: (
+          <RequireRole roles={['ADMIN']}>
+            <AuditLogsPage />
           </RequireRole>
         ),
       },

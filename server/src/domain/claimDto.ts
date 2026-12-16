@@ -103,6 +103,8 @@ export interface ClaimAuditRow {
   actor_user_id: string | null;
   actor_api_key_id: string | null;
   actor_user_name: string | null;
+  actor_api_key_name?: string | null;
+  actor_api_key_prefix?: string | null;
   changes_json: string | Record<string, unknown>;
   created_at: Date | string;
 }
@@ -114,6 +116,8 @@ export interface ClaimAuditEntryDto {
   actorUserId: string | null;
   actorApiKeyId: string | null;
   actorUserName: string | null;
+  actorApiKeyName: string | null;
+  actorApiKeyPrefix: string | null;
   changes: Record<string, unknown>;
   createdAt: string;
 }
@@ -199,6 +203,7 @@ export interface ClaimPaymentRow {
   recorded_by_user_id: string | null;
   recorded_by_user_name: string | null;
   recorded_by_api_key_id: string | null;
+  recorded_by_api_key_name?: string | null;
   created_at: Date | string;
 }
 
@@ -212,7 +217,51 @@ export interface ClaimPaymentDto {
   recordedByUserId: string | null;
   recordedByUserName: string | null;
   recordedByApiKeyId: string | null;
+  recordedByApiKeyName?: string | null;
   createdAt: string;
+}
+
+export interface PublicPolicyDto {
+  id: string;
+  policyNumber: string;
+  policyholderName: string;
+  coverType: CoverType;
+  excessAmount: string;
+}
+
+/**
+ * Partner-facing Claim DTO for /public/v1/*.
+ * Strictly omits internal policyholderDob and policyholderDobMasked (E1, multi-tenant-security-review §3.4).
+ */
+export interface ClaimPublicDto {
+  id: string;
+  claimReference: string;
+  externalReference: string | null;
+  status: ClaimStatus;
+  priority: ClaimPriority | null;
+  receivedAt: string;
+  acknowledgementDeadlineAt: string;
+  isOverdue: boolean;
+  acknowledgedAt: string | null;
+  extractionStatus: ExtractionStatus;
+  policyId: string | null;
+  policy: PublicPolicyDto | null;
+  policyNumberValue: string | null;
+  policyholderNameValue: string | null;
+  incidentDate: string | null;
+  typeOfLoss: TypeOfLoss | null;
+  amountClaimed: string | null;
+  description: string | null;
+  settlementAmount: string | null;
+  excessSnapshot: string | null;
+  amountPayable: string | null;
+  totalPaid: string;
+  approvedAt: string | null;
+  deniedReason: string | null;
+  settledAt: string | null;
+  version: number;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface ClaimActiveViewerDto {
@@ -418,6 +467,8 @@ export function toClaimAuditEntryDto(row: ClaimAuditRow): ClaimAuditEntryDto {
     actorUserId: row.actor_user_id,
     actorApiKeyId: row.actor_api_key_id,
     actorUserName: row.actor_user_name,
+    actorApiKeyName: row.actor_api_key_name ?? null,
+    actorApiKeyPrefix: row.actor_api_key_prefix ?? null,
     changes: parseJsonObject(row.changes_json),
     createdAt: toIsoString(row.created_at),
   };
@@ -483,7 +534,57 @@ export function toClaimPaymentDto(row: ClaimPaymentRow): ClaimPaymentDto {
     recordedByUserId: row.recorded_by_user_id,
     recordedByUserName: row.recorded_by_user_name ?? null,
     recordedByApiKeyId: row.recorded_by_api_key_id,
+    recordedByApiKeyName: row.recorded_by_api_key_name ?? null,
     createdAt: toIsoString(row.created_at),
+  };
+}
+
+export function toClaimPublicDto(row: ClaimJoinedRow, now: Date = new Date()): ClaimPublicDto {
+  const deadline =
+    row.acknowledgement_deadline_at instanceof Date
+      ? row.acknowledgement_deadline_at
+      : new Date(row.acknowledgement_deadline_at);
+
+  const policy: PublicPolicyDto | null =
+    row.p_id && row.p_policy_number && row.p_policyholder_name && row.p_cover_type
+      ? {
+          id: row.p_id,
+          policyNumber: row.p_policy_number,
+          policyholderName: row.p_policyholder_name,
+          coverType: row.p_cover_type,
+          excessAmount: String(row.p_excess_amount ?? '0.00'),
+        }
+      : null;
+
+  return {
+    id: row.id,
+    claimReference: row.claim_reference,
+    externalReference: row.external_reference,
+    status: row.status,
+    priority: row.priority,
+    receivedAt: toIsoString(row.received_at),
+    acknowledgementDeadlineAt: deadline.toISOString(),
+    isOverdue: row.status === 'REPORTED' && now.getTime() > deadline.getTime(),
+    acknowledgedAt: toNullableIsoString(row.acknowledged_at),
+    extractionStatus: row.extraction_status,
+    policyId: row.policy_id,
+    policy,
+    policyNumberValue: row.policy_number_value,
+    policyholderNameValue: row.policyholder_name_value,
+    incidentDate: toNullableDateOnly(row.incident_date),
+    typeOfLoss: row.type_of_loss,
+    amountClaimed: row.amount_claimed !== null ? String(row.amount_claimed) : null,
+    description: row.description,
+    settlementAmount: row.settlement_amount !== null ? String(row.settlement_amount) : null,
+    excessSnapshot: row.excess_snapshot !== null ? String(row.excess_snapshot) : null,
+    amountPayable: row.amount_payable !== null ? String(row.amount_payable) : null,
+    totalPaid: String(row.total_paid),
+    approvedAt: toNullableIsoString(row.approved_at),
+    deniedReason: row.denied_reason,
+    settledAt: toNullableIsoString(row.settled_at),
+    version: Number(row.version),
+    createdAt: toIsoString(row.created_at),
+    updatedAt: toIsoString(row.updated_at),
   };
 }
 

@@ -1,4 +1,7 @@
+import { extendZodWithOpenApi } from '@asteasolutions/zod-to-openapi';
 import { z } from 'zod';
+
+extendZodWithOpenApi(z);
 import {
   API_KEY_ACCESS_LEVELS,
   APPROVER_GROUP_TYPES,
@@ -771,3 +774,160 @@ export const recordPaymentSchema = z.object({
 export const settleClaimSchema = z.object({
   expectedVersion: expectedVersionField,
 });
+
+// -----------------------------------------------------------------------------
+// M6.1 Request Schemas (API Keys & Public Partner API /public/v1/*)
+// -----------------------------------------------------------------------------
+
+export const createApiKeySchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(1, 'API key name is required')
+    .max(120, 'API key name must be at most 120 characters'),
+  accessLevel: apiKeyAccessLevelSchema,
+  rateLimitPerMin: z
+    .number()
+    .int('rateLimitPerMin must be a whole number')
+    .min(1, 'rateLimitPerMin must be at least 1')
+    .max(10000, 'rateLimitPerMin must be at most 10000')
+    .optional(),
+});
+
+const isoDateTimeQuerySchema = z
+  .string()
+  .trim()
+  .optional()
+  .transform((v) => (v && v.length > 0 ? v : undefined))
+  .refine(
+    (v) =>
+      v === undefined ||
+      (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/.test(v) &&
+        !Number.isNaN(Date.parse(v))),
+    {
+      message:
+        'changedSince must be a valid ISO-8601 timestamp with timezone (e.g. 2026-12-16T00:00:00.000Z)',
+    },
+  );
+
+export const publicListClaimsQuerySchema = z.object({
+  status: claimStatusSchema.optional(),
+  changedSince: isoDateTimeQuerySchema,
+  cursor: z
+    .string()
+    .trim()
+    .max(256)
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : undefined)),
+  limit: z.coerce.number().int().min(1).max(100).default(25),
+});
+
+export const publicCreateClaimFieldsSchema = z.object({
+  externalReference: z
+    .union([z.string(), z.null(), z.undefined()])
+    .transform((val, ctx): string | null => {
+      if (val === undefined || val === null) {
+        return null;
+      }
+      const trimmed = val.trim();
+      if (trimmed.length === 0) {
+        return null;
+      }
+      if (trimmed.length > 128) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'externalReference must be at most 128 characters',
+        });
+        return z.NEVER;
+      }
+      return trimmed;
+    }),
+});
+
+export const publicRecordPaymentSchema = z
+  .object({
+    amount: decimalMoneyInputSchema.openapi({
+      type: 'string',
+      example: '250.00',
+      description: 'Positive decimal payment amount (up to 2 decimal places)',
+    }),
+    paymentReference: z
+      .string()
+      .trim()
+      .min(1, 'Payment reference is required')
+      .max(120, 'Payment reference must be at most 120 characters')
+      .openapi({ example: 'BACS-2026-99104' }),
+    paymentDate: isoDateSchema.optional().openapi({
+      example: '2026-12-16',
+      description:
+        'Optional YYYY-MM-DD payment date (defaults to today in organisation timezone; future dates rejected)',
+    }),
+  })
+  .openapi('PublicRecordPaymentRequest');
+
+// -----------------------------------------------------------------------------
+// M6.2 Request Schemas (Webhooks CRUD & Admin Audit History)
+// -----------------------------------------------------------------------------
+
+export const createWebhookSchema = z.object({
+  url: z
+    .string()
+    .trim()
+    .min(1, 'Webhook URL is required')
+    .max(2048, 'Webhook URL must be at most 2048 characters'),
+  events: z
+    .array(webhookEventSchema)
+    .min(1, 'At least one webhook event must be selected')
+    .transform((arr) => Array.from(new Set(arr))),
+  isActive: z.boolean().optional().default(true),
+});
+
+export const updateWebhookSchema = z
+  .object({
+    url: z
+      .string()
+      .trim()
+      .min(1, 'Webhook URL is required')
+      .max(2048, 'Webhook URL must be at most 2048 characters')
+      .optional(),
+    events: z
+      .array(webhookEventSchema)
+      .min(1, 'At least one webhook event must be selected')
+      .transform((arr) => Array.from(new Set(arr)))
+      .optional(),
+    isActive: z.boolean().optional(),
+  })
+  .refine(
+    (data) =>
+      data.url !== undefined || data.events !== undefined || data.isActive !== undefined,
+    { message: 'At least one field must be provided to update the webhook' },
+  );
+
+export const listAuditLogsQuerySchema = z
+  .object({
+    entityType: auditEntityTypeSchema.optional(),
+    entityId: z
+      .string()
+      .trim()
+      .optional()
+      .transform((v) => (v && v.length > 0 ? v : undefined))
+      .pipe(uuidV7Schema.optional()),
+    from: optionalIsoDateQuery,
+    to: optionalIsoDateQuery,
+    cursor: z
+      .string()
+      .trim()
+      .max(256)
+      .optional()
+      .transform((v) => (v && v.length > 0 ? v : undefined)),
+    limit: z.coerce.number().int().min(1).max(100).default(25),
+  })
+  .superRefine((data, ctx) => {
+    if (data.from && data.to && data.from > data.to) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['from'],
+        message: 'from date must be on or before to date',
+      });
+    }
+  });

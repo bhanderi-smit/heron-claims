@@ -141,6 +141,36 @@ export function HomeView() {
             </Link>
 
             <Link
+              to="/admin/api-keys"
+              className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs transition hover:border-slate-300"
+            >
+              <div className="text-sm font-semibold text-slate-900">Partner API Keys</div>
+              <p className="mt-1 text-xs text-slate-600">
+                Create scoped Bearer keys, inspect OpenAPI 3.1 docs, and revoke credentials.
+              </p>
+            </Link>
+
+            <Link
+              to="/admin/webhooks"
+              className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs transition hover:border-slate-300"
+            >
+              <div className="text-sm font-semibold text-slate-900">Webhooks</div>
+              <p className="mt-1 text-xs text-slate-600">
+                Manage HMAC-signed outbound webhooks for status changes, approvals, and payments.
+              </p>
+            </Link>
+
+            <Link
+              to="/admin/audit-logs"
+              className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs transition hover:border-slate-300"
+            >
+              <div className="text-sm font-semibold text-slate-900">Audit History</div>
+              <p className="mt-1 text-xs text-slate-600">
+                Filter organisation-wide audit entries with User, API Key, and System attribution.
+              </p>
+            </Link>
+
+            <Link
               to="/admin/users"
               className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs transition hover:border-slate-300"
             >

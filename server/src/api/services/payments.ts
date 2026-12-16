@@ -13,6 +13,7 @@ import { getDbPool } from '../../infra/db.js';
 import { emitClaimEvent } from '../../realtime/events.js';
 import { conflict, notFound, unprocessableEntity } from '../errors.js';
 import { writeAuditLog } from './audit.js';
+import { dispatchWebhookEventSafely } from './webhooks.js';
 
 interface OrgTimezoneRow extends RowDataPacket {
   timezone: string;
@@ -22,6 +23,7 @@ interface LockedClaimPaymentRow extends RowDataPacket {
   id: string;
   organisation_id: string;
   claim_reference: string;
+  external_reference: string | null;
   status: ClaimStatus;
   extraction_status: ExtractionStatus;
   priority: ClaimPriority | null;
@@ -106,7 +108,7 @@ export async function recordClaimPayment(
 
     const [rows] = await conn.execute<LockedClaimPaymentRow[]>(
       `SELECT
-         id, organisation_id, claim_reference, status, extraction_status, priority,
+         id, organisation_id, claim_reference, external_reference, status, extraction_status, priority,
          approver_group_type, acknowledged_by_user_id, assessment_cycle,
          amount_payable, total_paid, settled_at, version
        FROM claims
@@ -298,6 +300,48 @@ export async function recordClaimPayment(
       },
       { assessmentCycle: Number(current.assessment_cycle) },
     );
+
+    await dispatchWebhookEventSafely({
+      organisationId: current.organisation_id,
+      eventType: 'claim.payment_recorded',
+      data: {
+        claimId: current.id,
+        claimReference: current.claim_reference,
+        externalReference: current.external_reference,
+        payment: {
+          id: paymentId,
+          amount: amountStr,
+          paymentDate: effectivePaymentDate,
+          paymentReference,
+          recordedByType: input.actorType,
+          createdAt: now.toISOString(),
+        },
+        claimStatus: nextStatus,
+        totalPaid: newTotalPaidStr,
+        amountPayable: amountPayableStr,
+        settledAt: settledAt ? settledAt.toISOString() : null,
+        version: nextVersion,
+      },
+    });
+
+    if (current.status !== nextStatus) {
+      await dispatchWebhookEventSafely({
+        organisationId: current.organisation_id,
+        eventType: 'claim.status_changed',
+        data: {
+          claimId: current.id,
+          claimReference: current.claim_reference,
+          externalReference: current.external_reference,
+          previousStatus: current.status,
+          status: nextStatus,
+          totalPaid: newTotalPaidStr,
+          amountPayable: amountPayableStr,
+          settledAt: settledAt ? settledAt.toISOString() : null,
+          version: nextVersion,
+          updatedAt: now.toISOString(),
+        },
+      });
+    }
 
     const paymentDto: ClaimPaymentDto = {
       id: paymentId,

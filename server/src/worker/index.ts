@@ -10,6 +10,7 @@ import { closeRealtimeEmitter } from '../realtime/events.js';
 import { createEmailNotificationWorker } from './emailNotificationWorker.js';
 import { createOverdueDeadlineWorker } from './overdueDeadlineWorker.js';
 import { createPdfExtractionWorker } from './pdfExtractionWorker.js';
+import { createWebhookDeliveryWorker } from './webhookDeliveryWorker.js';
 
 const env = getEnv();
 
@@ -21,6 +22,7 @@ getS3Client();
 const pdfExtractionWorker = createPdfExtractionWorker(env.INSTANCE_ID);
 const emailNotificationWorker = createEmailNotificationWorker(env.INSTANCE_ID);
 const overdueDeadlineWorker = createOverdueDeadlineWorker(env.INSTANCE_ID);
+const webhookDeliveryWorker = createWebhookDeliveryWorker(env.INSTANCE_ID);
 
 void registerOverdueScanRepeatableJob()
   .then(() => {
@@ -67,7 +69,7 @@ const healthServer = http.createServer((req, res) => {
 
 healthServer.listen(env.WORKER_HEALTH_PORT, '0.0.0.0', () => {
   console.log(
-    `[${env.INSTANCE_ID}] Worker health server listening on port ${env.WORKER_HEALTH_PORT} (pdf-extraction, email-notification, overdue-deadline-scan active)`,
+    `[${env.INSTANCE_ID}] Worker health server listening on port ${env.WORKER_HEALTH_PORT} (pdf-extraction, email-notification, webhook-delivery, overdue-deadline-scan active)`,
   );
 });
 
@@ -86,6 +88,7 @@ async function shutdown(signal: string): Promise<void> {
     pdfExtractionWorker.close(),
     emailNotificationWorker.close(),
     overdueDeadlineWorker.close(),
+    webhookDeliveryWorker.close(),
     closeQueues(),
     closeMailer(),
     closeRealtimeEmitter(),

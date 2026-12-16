@@ -61,6 +61,7 @@ import { requireAuth, requireRoles } from '../middleware/auth.js';
 import { uploadClaimPdfSingle, validateUploadedPdf } from '../middleware/upload.js';
 import { writeAuditLog } from '../services/audit.js';
 import { recordClaimPayment } from '../services/payments.js';
+import { dispatchWebhookEventSafely } from '../services/webhooks.js';
 
 type ClaimQueryRow = ClaimJoinedRow & RowDataPacket;
 type ClaimAuditQueryRow = ClaimAuditRow & RowDataPacket;
@@ -241,9 +242,13 @@ async function fetchClaimDetailForActor(
   const [historyRows] = await executor.execute<ClaimAuditQueryRow[]>(
     `SELECT
        al.id, al.action, al.actor_type, al.actor_user_id, al.actor_api_key_id,
-       u.full_name AS actor_user_name, al.changes_json, al.created_at
+       u.full_name AS actor_user_name,
+       ak.name AS actor_api_key_name,
+       ak.key_prefix AS actor_api_key_prefix,
+       al.changes_json, al.created_at
      FROM audit_logs al
      LEFT JOIN users u ON u.id = al.actor_user_id
+     LEFT JOIN api_keys ak ON ak.id = al.actor_api_key_id
      WHERE al.organisation_id = ? AND al.entity_type = 'CLAIM' AND al.entity_id = ?
      ORDER BY al.created_at DESC, al.id DESC
      LIMIT 100`,
@@ -291,9 +296,12 @@ async function fetchClaimDetailForActor(
        pay.id, pay.claim_id, pay.amount, pay.payment_date, pay.payment_reference,
        pay.recorded_by_type, pay.recorded_by_user_id,
        u.full_name AS recorded_by_user_name,
-       pay.recorded_by_api_key_id, pay.created_at
+       pay.recorded_by_api_key_id,
+       ak.name AS recorded_by_api_key_name,
+       pay.created_at
      FROM payments pay
      LEFT JOIN users u ON u.id = pay.recorded_by_user_id
+     LEFT JOIN api_keys ak ON ak.id = pay.recorded_by_api_key_id
      WHERE pay.organisation_id = ? AND pay.claim_id = ?
      ORDER BY pay.created_at ASC, pay.id ASC`,
     [actor.organisationId, claimRow.id],
@@ -1312,6 +1320,21 @@ export function createClaimsRouter(): Router {
             ),
             { assessmentCycle: updatedDetail.assessmentCycle },
           );
+          await dispatchWebhookEventSafely({
+            organisationId: auth.organisationId,
+            eventType: 'claim.status_changed',
+            data: {
+              claimId: updatedDetail.id,
+              claimReference: updatedDetail.claimReference,
+              externalReference: updatedDetail.externalReference,
+              previousStatus: current.status,
+              status: updatedDetail.status,
+              matchedRuleName: updatedDetail.matchedRuleNameSnapshot,
+              deniedReason: updatedDetail.deniedReason,
+              version: updatedDetail.version,
+              updatedAt: updatedDetail.updatedAt,
+            },
+          });
         }
 
         res.status(200).json({ claim: updatedDetail });
@@ -1673,6 +1696,36 @@ export function createClaimsRouter(): Router {
             ),
             { assessmentCycle: updatedDetail.assessmentCycle },
           );
+          if (updatedDetail.status === 'APPROVED') {
+            await dispatchWebhookEventSafely({
+              organisationId: auth.organisationId,
+              eventType: 'claim.status_changed',
+              data: {
+                claimId: updatedDetail.id,
+                claimReference: updatedDetail.claimReference,
+                externalReference: updatedDetail.externalReference,
+                previousStatus: current.status,
+                status: updatedDetail.status,
+                version: updatedDetail.version,
+                updatedAt: updatedDetail.updatedAt,
+              },
+            });
+            await dispatchWebhookEventSafely({
+              organisationId: auth.organisationId,
+              eventType: 'claim.approved',
+              data: {
+                claimId: updatedDetail.id,
+                claimReference: updatedDetail.claimReference,
+                externalReference: updatedDetail.externalReference,
+                status: 'APPROVED',
+                settlementAmount: updatedDetail.settlementAmount,
+                excessSnapshot: updatedDetail.excessSnapshot,
+                amountPayable: updatedDetail.amountPayable,
+                approvedAt: updatedDetail.approvedAt,
+                version: updatedDetail.version,
+              },
+            });
+          }
         }
 
         res.status(200).json({ claim: updatedDetail });
@@ -1770,6 +1823,20 @@ export function createClaimsRouter(): Router {
         if (updatedDetail) {
           await emitClaimEvent('claim:updated', toRealtimeClaimPayload(updatedDetail, 'DENIED'), {
             assessmentCycle: updatedDetail.assessmentCycle,
+          });
+          await dispatchWebhookEventSafely({
+            organisationId: auth.organisationId,
+            eventType: 'claim.status_changed',
+            data: {
+              claimId: updatedDetail.id,
+              claimReference: updatedDetail.claimReference,
+              externalReference: updatedDetail.externalReference,
+              previousStatus: current.status,
+              status: updatedDetail.status,
+              deniedReason: updatedDetail.deniedReason,
+              version: updatedDetail.version,
+              updatedAt: updatedDetail.updatedAt,
+            },
           });
         }
 
@@ -1885,6 +1952,19 @@ export function createClaimsRouter(): Router {
             toRealtimeClaimPayload(updatedDetail, 'INFO_REQUESTED'),
             { assessmentCycle: updatedDetail.assessmentCycle },
           );
+          await dispatchWebhookEventSafely({
+            organisationId: auth.organisationId,
+            eventType: 'claim.status_changed',
+            data: {
+              claimId: updatedDetail.id,
+              claimReference: updatedDetail.claimReference,
+              externalReference: updatedDetail.externalReference,
+              previousStatus: current.status,
+              status: updatedDetail.status,
+              version: updatedDetail.version,
+              updatedAt: updatedDetail.updatedAt,
+            },
+          });
         }
 
         res.status(200).json({ claim: updatedDetail });
@@ -2145,6 +2225,21 @@ export function createClaimsRouter(): Router {
             ),
             { assessmentCycle: updatedDetail.assessmentCycle },
           );
+          await dispatchWebhookEventSafely({
+            organisationId: auth.organisationId,
+            eventType: 'claim.status_changed',
+            data: {
+              claimId: updatedDetail.id,
+              claimReference: updatedDetail.claimReference,
+              externalReference: updatedDetail.externalReference,
+              previousStatus: current.status,
+              status: updatedDetail.status,
+              matchedRuleName: updatedDetail.matchedRuleNameSnapshot,
+              deniedReason: updatedDetail.deniedReason,
+              version: updatedDetail.version,
+              updatedAt: updatedDetail.updatedAt,
+            },
+          });
         }
 
         res.status(200).json({ claim: updatedDetail });
@@ -2455,6 +2550,22 @@ export function createClaimsRouter(): Router {
         if (updatedDetail) {
           await emitClaimEvent('claim:updated', toRealtimeClaimPayload(updatedDetail, 'SETTLED'), {
             assessmentCycle: updatedDetail.assessmentCycle,
+          });
+          await dispatchWebhookEventSafely({
+            organisationId: auth.organisationId,
+            eventType: 'claim.status_changed',
+            data: {
+              claimId: updatedDetail.id,
+              claimReference: updatedDetail.claimReference,
+              externalReference: updatedDetail.externalReference,
+              previousStatus: current.status,
+              status: updatedDetail.status,
+              totalPaid: updatedDetail.totalPaid,
+              amountPayable: updatedDetail.amountPayable,
+              settledAt: updatedDetail.settledAt,
+              version: updatedDetail.version,
+              updatedAt: updatedDetail.updatedAt,
+            },
           });
         }
 

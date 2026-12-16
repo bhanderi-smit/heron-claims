@@ -42,3 +42,11 @@ export function payloadTooLarge(
 export function unprocessableEntity(code: string, message: string, details?: unknown): AppError {
   return new AppError(422, code, message, details);
 }
+
+export function tooManyRequests(
+  code = 'RATE_LIMIT_EXCEEDED',
+  message = 'Rate limit exceeded. Please retry later.',
+  details?: unknown,
+): AppError {
+  return new AppError(429, code, message, details);
+}

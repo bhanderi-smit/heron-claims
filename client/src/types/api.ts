@@ -113,6 +113,7 @@ export interface ClaimPaymentDto {
   recordedByUserId: string | null;
   recordedByUserName: string | null;
   recordedByApiKeyId: string | null;
+  recordedByApiKeyName?: string | null;
   createdAt: string;
 }
 
@@ -225,6 +226,8 @@ export interface ClaimAuditEntryDto {
   actorUserId: string | null;
   actorApiKeyId: string | null;
   actorUserName: string | null;
+  actorApiKeyName?: string | null;
+  actorApiKeyPrefix?: string | null;
   changes: Record<string, unknown>;
   createdAt: string;
 }
@@ -309,4 +312,69 @@ export interface ApiErrorBody {
     details?: unknown;
   };
   currentClaim?: ClaimDetailDto;
+}
+
+export type ApiKeyAccessLevel = 'READ_ONLY' | 'READ_WRITE';
+
+export interface ApiKeyDto {
+  id: string;
+  organisationId: string;
+  name: string;
+  keyPrefix: string;
+  accessLevel: ApiKeyAccessLevel;
+  rateLimitPerMin: number;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+  isActive: boolean;
+  createdByUserId: string;
+  createdByUserName: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type WebhookEvent = 'claim.status_changed' | 'claim.approved' | 'claim.payment_recorded';
+
+export interface WebhookDto {
+  id: string;
+  organisationId: string;
+  url: string;
+  events: WebhookEvent[];
+  isActive: boolean;
+  secretHint: string;
+  createdByUserId: string;
+  createdByUserName: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type AuditEntityType =
+  | 'CLAIM'
+  | 'POLICY'
+  | 'APPROVAL_RULE'
+  | 'API_KEY'
+  | 'PAYMENT'
+  | 'WEBHOOK'
+  | 'ORGANISATION';
+
+export interface AuditLogDto {
+  id: string;
+  organisationId: string;
+  entityType: AuditEntityType;
+  entityId: string;
+  action: string;
+  actorType: 'USER' | 'API_KEY' | 'SYSTEM';
+  actorUserId: string | null;
+  actorUserName: string | null;
+  actorUserEmail: string | null;
+  actorApiKeyId: string | null;
+  actorApiKeyName: string | null;
+  actorApiKeyPrefix: string | null;
+  changes: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface PaginatedAuditLogsResponse {
+  data: AuditLogDto[];
+  nextCursor: string | null;
+  hasMore: boolean;
 }

@@ -1,6 +1,6 @@
 # Heron Claims — Project Progress & Milestone Roadmap (M0–M7)
 
-> **Current Phase**: `M5 (M5.1 + M5.2) — Approved by User; Ready for M6.1 + M6.2`
+> **Current Phase**: `M6 (M6.1 + M6.2) — Approved by User; Ready for M7.1 + M7.2`
 > **Authoritative Inputs**: `docs/ASSIGNMENT.md`, `samples/`, `docs/ARCHITECTURE.md`, `docs/DECISIONS.md`, `docs/REQUIREMENTS_TRACEABILITY.md`
 > **Rule**: M0 is approved (`2026-12-16`). Every post-M0 feature (`M1.1`–`M7.3`, or approved milestone pair) MUST still stop at Step 4 for Implementation Plan & Dependency Approval before coding.
 
@@ -276,14 +276,14 @@ This roadmap is derived directly from `docs/ASSIGNMENT.md` (16 mandatory require
 ### M6: Public Partner API, Rate Limiting, OpenAPI, Webhooks & Full Audit
 
 #### `M6.1` — API Keys, `/public/v1/*`, Cursor Pagination, Redis `429` Rate Limit & OpenAPI 3.1
-- **Status**: `[ ]` Not Started
+- **Status**: `[x]` Approved by User (`2026-12-16`)
 - **Dependencies**: `M5.2`
 - **Scope**:
   - `GET/POST /api/v1/api-keys`, `POST /api/v1/api-keys/:id/revoke` (`ADMIN` only; `hc_live_<32hex>` displayed once; SHA-256 hash stored; audited).
   - `/public/v1/*`: `GET /claims` (`status`, `changedSince`, opaque base64url `(updatedAt, id)` cursor, `limit` 1..100), `GET /claims/:id`, `POST /claims` (`READ_WRITE`, PDF `<=10MB`, optional `externalReference` with `409` duplicate guard), `POST /claims/:id/payments` (`READ_WRITE`, `SELECT ... FOR UPDATE`).
   - Atomic Redis Lua sliding-window rate limiter (`120 req/min/key` default) returning `429` + `Retry-After` + `X-RateLimit-*` headers.
-  - `GET /openapi.json` (OpenAPI 3.1 generated from shared Zod schemas via `zod-to-openapi`) + `GET /docs` (interactive Swagger UI / Scalar).
-  - React Admin API Keys management page.
+  - `GET /openapi.json` (OpenAPI 3.1 generated from shared Zod schemas via `@asteasolutions/zod-to-openapi`) + `GET /docs` (self-hosted `swagger-ui-express`).
+  - React Admin API Keys management page (`/admin/api-keys`).
 - **Measurable Acceptance Criteria**:
   1. `READ_ONLY` key gets `403` on `POST /public/v1/claims` and `POST /public/v1/claims/:id/payments`; revoked key gets `401`.
   2. 121st request within 60s returns `429` with `Retry-After` header.
@@ -291,24 +291,30 @@ This roadmap is derived directly from `docs/ASSIGNMENT.md` (16 mandatory require
   4. `GET /openapi.json` validates cleanly as OpenAPI 3.1 and `GET /docs` loads in browser.
   5. Audit log records `actor_type = 'API_KEY'` and `actor_api_key_id` for Public API writes.
   6. 5 concurrent `POST /public/v1/claims/:id/payments` requests (no `expectedVersion`, incrementing `claims.version` inside `SELECT ... FOR UPDATE`) totaling `> amount_payable` yield `2 x 201` + `3 x 422 PAYMENT_EXCEEDS_PAYABLE` without exceeding `amount_payable`.
-- **Automated Verification**: Public API integration suite (including 5-way `POST /public/v1/claims/:id/payments` concurrency race) + OpenAPI validator + Antigravity Browser check of `/docs` and Admin API Keys UI.
-- **Evidence Log**: _Pending M6.1 execution._
+- **Automated Verification**: Public API integration suite (including 5-way `POST /public/v1/claims/:id/payments` concurrency race & 121-req `429`) + OpenAPI 3.1 validation + live Nginx checks.
+- **Evidence Log (`2026-12-16`)**:
+  - `docker compose up -d --build` exited `0`; all 8 runtime services `Up (healthy)`; `server/` & `client/` compiled cleanly inside `node:26-alpine` with approved `@asteasolutions/zod-to-openapi@^7.3.0` + `swagger-ui-express@^5.0.1` (zero DB migrations, zero new client packages).
+  - `docker compose --profile test run --rm --build test-runner` passed **17 test files, 82/82 tests** in `5.39s`, including `tests/unit/m6-ssrf-and-openapi.test.ts` (5) and `tests/integration/m6-public-api.test.ts` (5 — verified Admin-only CRUD, one-time `hc_live_*` display, SHA-256 hash storage, revoke `401`, `hc_live_*` rejected on `/api/v1/*`, `READ_ONLY` `403`, `externalReference: ""` -> `null`, duplicate `externalReference` `409`, worker PDF extraction, base64url `(updatedAt, id)` cursor pagination, `ClaimPublicDTO` DOB omission, 5-way concurrent `POST /public/v1/claims/:id/payments` `2 x 201` + `3 x 422 PAYMENT_EXCEEDS_PAYABLE` + `SETTLED` + `API_KEY` audit attribution, 120 `200` + 121st `429 RATE_LIMIT_EXCEEDED` + `Retry-After` across Nginx, and live `/openapi.json` `3.1.0` + `/docs/`).
+  - Live Nginx verified `200` on `/openapi.json`, `/docs`, `/docs/`, `/docs/swagger-ui-init.js`, and `/admin/api-keys`.
+  - *Note*: Automated Antigravity Browser subagent could not attach to Chrome (`DevToolsActivePort` ENOENT on host); manual browser walkthrough steps are provided for Step 10.
 
 #### `M6.2` — SSRF-Safe HMAC Webhooks, BullMQ Retries & Admin Audit History UI
-- **Status**: `[ ]` Not Started
+- **Status**: `[x]` Approved by User (`2026-12-16`)
 - **Dependencies**: `M6.1`
 - **Scope**:
-  - `GET/POST/PATCH/DELETE /api/v1/webhooks` (`ADMIN` only, returns secret once on create).
-  - SSRF protection (`E12`): blocks loopback, link-local, RFC1918/Docker-private IPs & `localhost` by default (`WEBHOOK_ALLOW_PRIVATE_NETWORKS=true` opt-in for local test receiver), with DNS-resolution re-check in worker prior to HTTP dispatch.
+  - `GET/POST/PATCH/DELETE /api/v1/webhooks` (`ADMIN` only, returns signing secret once on create, transactional child delivery cleanup on delete).
+  - SSRF protection (`E12`): blocks loopback, link-local, RFC1918/ULA/CGNAT/Docker-private IPs, IPv4-mapped IPv6, `localhost`/single-label hosts, and redirects by default (`WEBHOOK_ALLOW_PRIVATE_NETWORKS=true` opt-in for local test receiver), with DNS-resolution re-check in worker prior to HTTP dispatch.
   - BullMQ `webhook-delivery` queue emitting `claim.status_changed`, `claim.approved`, `claim.payment_recorded` signed with `X-Heron-Signature: sha256=<hex>`, 10s timeout, 5-attempt exponential backoff (`5s, 30s, 2m, 10m, 30m`), recording status in `webhook_deliveries`.
-  - `GET /api/v1/audit-logs` (`ADMIN` only, filters by `entityType`, `entityId`, `from`, `to`, cursor pagination).
-  - React Admin Webhooks UI + Admin Audit History page + Claim Detail `History` tab.
+  - `GET /api/v1/audit-logs` (`ADMIN` only, filters by `entityType`, `entityId`, `from`, `to` in org timezone, cursor pagination, User & API Key attribution).
+  - React Admin Webhooks UI (`/admin/webhooks`) + Admin Audit History page (`/admin/audit-logs`) + Claim Detail `History` tab (strictly `entity_type = 'CLAIM'`).
 - **Measurable Acceptance Criteria**:
   1. Local HTTP receiver verifies valid `X-Heron-Signature` HMAC-SHA256 for all 3 event types and verifies retry attempt after simulated `500` response.
   2. Registering `http://127.0.0.1:9000/hook` or `http://169.254.169.254/latest` fails with `400` when `WEBHOOK_ALLOW_PRIVATE_NETWORKS=false`.
   3. Audit History UI displays changes for claims, rules, API keys, payments, and policy DOB updates with API key attribution where applicable.
-- **Automated Verification**: Integration webhook + HMAC + SSRF + retry tests + Antigravity Browser check.
-- **Evidence Log**: _Pending M6.2 execution._
+- **Automated Verification**: Integration webhook + HMAC + SSRF + retry + audit suite + live Nginx checks.
+- **Evidence Log (`2026-12-16`)**:
+  - Verified in `tests/unit/m6-ssrf-and-openapi.test.ts` (5) and `tests/integration/m6-webhooks-and-audit.test.ts` (3 — part of **17 files, 82/82 tests** passing in `5.39s` inside Docker `test-runner`): live Nginx rejected all 10 SSRF URLs (`127.0.0.1`, `localhost`, `169.254.169.254`, `10.x`, `172.16.x`, `192.168.x`, `[::1]`, `[::ffff:127.0.0.1]`, `api-1`, `ftp:`) with `400`, verified Admin CRUD + one-time `whsec_*` secret + cross-org `404` + transactional delete with child deliveries, verified real local HTTP receiver HMAC-SHA256 signatures across all 3 events (`claim.status_changed`, `claim.approved`, `claim.payment_recorded`) + `500` -> automatic BullMQ retry -> `200` `DELIVERED` (`attempt_count = 2`) with zero `policyholderDob`, verified `worker-1` startup log `webhook-delivery` active, and verified `ADMIN`-only `GET /api/v1/audit-logs` (`403` for Handler/Adjuster, cross-org isolation, filters, cursor pagination, `API_KEY` attribution, `POLICY_DOB_UPDATED` visible to Admin while strictly excluded from `GET /api/v1/claims/:id` `history`).
+  - Live Nginx verified `200 text/html` on `/admin/webhooks` and `/admin/audit-logs`; `git status --short docs/ASSIGNMENT.md samples/` clean.
 
 ---
 

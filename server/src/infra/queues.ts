@@ -3,8 +3,20 @@ import { getBullMqConnectionOptions } from './redis.js';
 
 export const PDF_EXTRACTION_QUEUE = 'pdf-extraction';
 export const EMAIL_NOTIFICATION_QUEUE = 'email-notification';
+export const WEBHOOK_DELIVERY_QUEUE = 'webhook-delivery';
 export const OVERDUE_DEADLINE_SCAN_QUEUE = 'overdue-deadline-scan';
 export const OVERDUE_SCAN_SCHEDULER_ID = 'overdue-deadline-scan-every-minute';
+
+/** E12: 5 exponential-backoff retry delays (5s, 30s, 2m, 10m, 30m). */
+export const WEBHOOK_RETRY_DELAYS_MS = [
+  5_000,
+  30_000,
+  120_000,
+  600_000,
+  1_800_000,
+] as const;
+
+export const WEBHOOK_MAX_ATTEMPTS = WEBHOOK_RETRY_DELAYS_MS.length + 1; // 1 initial + 5 retries
 
 export interface PdfExtractionJobData {
   claimId: string;
@@ -41,8 +53,16 @@ export interface OverdueScanJobData {
   triggeredAt?: string;
 }
 
+export interface WebhookDeliveryJobData {
+  deliveryId: string;
+  webhookId: string;
+  organisationId: string;
+  eventType: string;
+}
+
 let pdfExtractionQueue: Queue<PdfExtractionJobData> | null = null;
 let emailNotificationQueue: Queue<EmailNotificationJobData> | null = null;
+let webhookDeliveryQueue: Queue<WebhookDeliveryJobData> | null = null;
 let overdueDeadlineScanQueue: Queue<OverdueScanJobData> | null = null;
 
 export function getPdfExtractionQueue(): Queue<PdfExtractionJobData> {
@@ -99,6 +119,23 @@ export function getOverdueDeadlineScanQueue(): Queue<OverdueScanJobData> {
   return overdueDeadlineScanQueue;
 }
 
+export function getWebhookDeliveryQueue(): Queue<WebhookDeliveryJobData> {
+  if (!webhookDeliveryQueue) {
+    webhookDeliveryQueue = new Queue<WebhookDeliveryJobData>(WEBHOOK_DELIVERY_QUEUE, {
+      connection: getBullMqConnectionOptions(),
+      defaultJobOptions: {
+        attempts: WEBHOOK_MAX_ATTEMPTS,
+        backoff: {
+          type: 'webhook-schedule',
+        },
+        removeOnComplete: 1000,
+        removeOnFail: 1000,
+      },
+    });
+  }
+  return webhookDeliveryQueue;
+}
+
 export async function enqueuePdfExtractionJob(data: PdfExtractionJobData): Promise<string> {
   const queue = getPdfExtractionQueue();
   const job = await queue.add('extract-claim-pdf', data, {
@@ -113,6 +150,17 @@ export async function enqueueEmailNotificationJob(
   const queue = getEmailNotificationQueue();
   const job = await queue.add(data.type.toLowerCase(), data);
   return job.id ?? '';
+}
+
+export async function enqueueWebhookDeliveryJob(
+  data: WebhookDeliveryJobData,
+  customQueue?: Queue<WebhookDeliveryJobData>,
+): Promise<string> {
+  const queue = customQueue ?? getWebhookDeliveryQueue();
+  const job = await queue.add(data.eventType, data, {
+    jobId: `wh-delivery-${data.deliveryId}`,
+  });
+  return job.id ?? data.deliveryId;
 }
 
 export async function registerOverdueScanRepeatableJob(): Promise<void> {
@@ -147,6 +195,11 @@ export async function closeQueues(): Promise<void> {
   if (emailNotificationQueue) {
     const current = emailNotificationQueue;
     emailNotificationQueue = null;
+    closers.push(current.close());
+  }
+  if (webhookDeliveryQueue) {
+    const current = webhookDeliveryQueue;
+    webhookDeliveryQueue = null;
     closers.push(current.close());
   }
   if (overdueDeadlineScanQueue) {

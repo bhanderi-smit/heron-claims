@@ -179,17 +179,25 @@ describe('M2.1 + M2.2 Integration — Auth, Tenant Isolation, Org Settings, User
       expect(meRes.body.user.id).toBe(org1HandlerId);
       expect(meRes.body.organisation.id).toBe(org1Id);
 
-      // Verify JWT works seamlessly across both api-1 and api-2 behind Nginx
+      // Verify JWT works seamlessly across both api-1 and api-2 behind Nginx (concurrent burst exercises least_conn even under parallel Vitest load)
       const seenInstances = new Set<string>();
-      for (let i = 0; i < 8; i++) {
-        const res = await fetch(`${NGINX_BASE_URL}/api/v1/auth/me`, {
-          headers: { Authorization: `Bearer ${org1AdminToken}` },
-        });
-        expect(res.status).toBe(200);
-        const instanceId = res.headers.get('x-instance-id');
-        if (instanceId) seenInstances.add(instanceId);
-        const body = (await res.json()) as { user: { id: string } };
-        expect(body.user.id).toBe(org1AdminId);
+      for (let wave = 0; wave < 3 && seenInstances.size < 2; wave++) {
+        const responses = await Promise.all(
+          Array.from({ length: 8 }, () =>
+            fetch(`${NGINX_BASE_URL}/api/v1/auth/me`, {
+              headers: { Authorization: `Bearer ${org1AdminToken}` },
+            }).then(async (res) => ({
+              status: res.status,
+              instanceId: res.headers.get('x-instance-id'),
+              body: (await res.json()) as { user: { id: string } },
+            })),
+          ),
+        );
+        for (const r of responses) {
+          expect(r.status).toBe(200);
+          if (r.instanceId) seenInstances.add(r.instanceId);
+          expect(r.body.user.id).toBe(org1AdminId);
+        }
       }
       expect(seenInstances.has('api-1')).toBe(true);
       expect(seenInstances.has('api-2')).toBe(true);
