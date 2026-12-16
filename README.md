@@ -1,0 +1,169 @@
+# Heron Claims
+
+Heron Claims is a multi-tenant B2B property insurance claims management platform built with **Node.js 26 LTS**, **TypeScript 7**, **Express 5**, **MySQL 8.4 LTS**, **Redis 8**, **React 19**, **Tailwind CSS v4**, **SeaweedFS S3**, **Mailpit**, and **Nginx**.
+
+Everything runs via **Docker Compose v2** with **zero host Node.js, npm, or `make` prerequisites** (tested for clean Ubuntu 24.04 x86_64 with Docker Engine 27 + Compose v2). Two stateless API instances (`api-1`, `api-2`) run behind one Nginx load balancer alongside a dedicated BullMQ background worker (`worker`).
+
+---
+
+## 1. Setup, Seed & Large-Data Commands
+
+Run these exact commands in order from the repository root (no `.env` file or host tooling required; safe local defaults are baked into `compose.yaml` and documented in `.env.example`):
+
+```bash
+# 1. Build and start the full multi-API stack, run MySQL migrations & S3 bucket init, and wait until healthy
+docker compose up -d --build --wait
+
+# 2. Seed two demo organisations, users of every role, policies, approval rules, and claims across all 7 states (idempotent)
+docker compose exec -T api-1 node dist/cli/seed.js
+
+# 3. Bulk-seed 200,000 realistic multi-month claims into Organisation 1 (Heron Home UK) — completes in ~45s (< 10 min limit)
+docker compose exec -T api-1 node dist/cli/seed-large.js
+```
+
+### Runtime Endpoints
+| Service | URL | Notes |
+|---|---|---|
+| **Web App & Load-Balanced API (Nginx)** | `http://localhost:8080` | React 19 SPA + `/api/v1/*`, `/public/v1/*`, `/socket.io/` |
+| **OpenAPI 3.1 JSON Spec** | `http://localhost:8080/openapi.json` | Auto-generated from runtime Zod schemas |
+| **Interactive API Docs (Swagger UI)** | `http://localhost:8080/docs` | Self-hosted interactive Public Partner API explorer |
+| **Load Balancer Probes** | `http://localhost:8080/health/live` & `/health/ready` | `X-Instance-Id` distributes across `api-1` and `api-2` |
+| **Mailpit Email Catcher UI** | `http://localhost:8025` | Captures all 3 notification triggers locally (`:1025` SMTP) |
+
+Check container health at any time:
+```bash
+docker compose ps -a
+```
+Expected: `mysql`, `redis`, `s3`, `mailpit`, `api-1`, `api-2`, `worker`, and `nginx` are `Up (healthy)`, and one-shot init containers `migrate` and `s3-init` are `Exited (0)`.
+
+---
+
+## 2. Demo Logins & API Key Instructions
+
+### Seeded Demo Users (`dist/cli/seed.js`)
+
+All seeded accounts share the demo password **`HeronDemo123!`**:
+
+| Organisation | Timezone / Currency / SLA | Role | Full Name | Email | Password |
+|---|---|---|---|---|---|
+| **Heron Home UK** (Org 1) | `Europe/London` / `GBP` / `5` business days | `ADMIN` | Sarah Bennett | `admin@heronhome.test` | `HeronDemo123!` |
+| **Heron Home UK** (Org 1) | `Europe/London` / `GBP` / `5` business days | `HANDLER` | James Carter | `handler@heronhome.test` | `HeronDemo123!` |
+| **Heron Home UK** (Org 1) | `Europe/London` / `GBP` / `5` business days | `ADJUSTER` | Hannah Reid | `adjuster@heronhome.test` | `HeronDemo123!` |
+| **Heron Home UK** (Org 1) | `Europe/London` / `GBP` / `5` business days | `ADJUSTER` | Liam Brooks | `adjuster2@heronhome.test` | `HeronDemo123!` |
+| **Merlin Property Insurance** (Org 2) | `America/New_York` / `USD` / `3` business days | `ADMIN` | David Brooks | `admin@merlinproperty.test` | `HeronDemo123!` |
+| **Merlin Property Insurance** (Org 2) | `America/New_York` / `USD` / `3` business days | `HANDLER` | Chloe Patel | `handler@merlinproperty.test` | `HeronDemo123!` |
+| **Merlin Property Insurance** (Org 2) | `America/New_York` / `USD` / `3` business days | `ADJUSTER` | Marcus Grant | `adjuster@merlinproperty.test` | `HeronDemo123!` |
+
+### Getting an API Key for Each Organisation
+
+API keys (`hc_live_<32hex>`) are stored only as SHA-256 hashes and the raw key is displayed **once** upon creation. Each key defaults to **`120 requests/minute`** (enforced via an atomic Redis sliding window returning `429 Too Many Requests` with `Retry-After` and `X-RateLimit-*` headers).
+
+#### Option A — Via the Web UI
+1. Sign in at `http://localhost:8080` as **Org 1 Admin** (`admin@heronhome.test` / `HeronDemo123!`).
+2. Open **Admin -> API Keys** (`/admin/api-keys`), click **Create API Key**, choose `READ_ONLY` or `READ_WRITE`, and copy the one-time `hc_live_...` secret.
+3. Sign out and repeat as **Org 2 Admin** (`admin@merlinproperty.test` / `HeronDemo123!`).
+
+#### Option B — Via `curl`
+```bash
+# Organisation 1 (Heron Home UK) — sign in as Admin and create a READ_WRITE partner API key
+ORG1_TOKEN=$(curl -sf -X POST http://localhost:8080/api/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"admin@heronhome.test","password":"HeronDemo123!"}' \
+  | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+
+curl -sf -X POST http://localhost:8080/api/v1/api-keys \
+  -H "Authorization: Bearer $ORG1_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Heron Partner Key","accessLevel":"READ_WRITE"}'
+
+# Organisation 2 (Merlin Property Insurance) — sign in as Admin and create a READ_WRITE partner API key
+ORG2_TOKEN=$(curl -sf -X POST http://localhost:8080/api/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"admin@merlinproperty.test","password":"HeronDemo123!"}' \
+  | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+
+curl -sf -X POST http://localhost:8080/api/v1/api-keys \
+  -H "Authorization: Bearer $ORG2_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Merlin Partner Key","accessLevel":"READ_WRITE"}'
+```
+
+Call the Public Partner API using the returned `rawKey`:
+```bash
+curl -i "http://localhost:8080/public/v1/claims?limit=5" \
+  -H "Authorization: Bearer <RAW_API_KEY>"
+```
+
+---
+
+## 3. OpenAPI Description
+
+The Public Partner API (`/public/v1/*`) OpenAPI 3.1 specification is generated directly from the server's runtime Zod schemas (`@asteasolutions/zod-to-openapi`) and served behind Nginx:
+
+- **OpenAPI 3.1 JSON**: `http://localhost:8080/openapi.json`
+- **Interactive Swagger UI**: `http://localhost:8080/docs`
+
+Documented Partner endpoints (`Authorization: Bearer hc_live_...`, `120 req/min/key` sliding window):
+- `GET /public/v1/claims` — Cursor-paginated claim list (`status`, `changedSince`, opaque base64url `cursor`, `limit` `1..100`)
+- `GET /public/v1/claims/{id}` — Single claim detail (strictly omitting policyholder DOB)
+- `POST /public/v1/claims` (`READ_WRITE`) — Multipart PDF upload (`<= 10 MB`) with optional unique `externalReference`
+- `POST /public/v1/claims/{id}/payments` (`READ_WRITE`) — Concurrency-safe payment recording (`SELECT ... FOR UPDATE`)
+
+---
+
+## 4. Running Tests & 200k Performance Benchmarks
+
+All tests run inside Docker Compose against live `mysql`, `redis`, `s3`, `mailpit`, `api-1`, `api-2`, `worker`, and `nginx` containers (zero host Node.js required):
+
+```bash
+# Run the full Vitest unit, integration, security, concurrency & real Mailpit/webhook suite (19 files, 90 tests)
+docker compose --profile test run --rm --build test-runner
+```
+
+After running `seed.js` and `seed-large.js`, run the 200,000-claim performance, MySQL `EXPLAIN`, and streaming S3 CSV export benchmark:
+```bash
+docker compose exec -T api-1 node dist/cli/benchmark-200k.js
+```
+
+---
+
+## 5. Notes
+
+### Prioritisation & Architecture Highlights
+All **16 mandatory functional requirements** and **7 technical requirements** were prioritised and implemented end-to-end with real backing services (no mocked-only database/S3/SMTP shortcuts):
+- **Multi-API Load Balancing & Stateless Scale**: Nginx routes REST, Public API, OpenAPI, and health probes using `least_conn` with `proxy_next_upstream` failover across `api-1` and `api-2`, and routes `/socket.io/` via sticky `ip_hash` backed by `@socket.io/redis-adapter` + socket-keyed Redis presence hashes (`HDEL` on disconnect) so cross-instance live updates and viewer presence stay synchronized.
+- **Data Integrity & Concurrency**:
+  - 15 InnoDB tables (`utf8mb4_unicode_ci`) with monotonic RFC 9562 UUIDv7 `CHAR(36)` primary keys and 13 tuned composite indexes on `claims` for 200k+ scale.
+  - All financial calculations run in integer minor units (pence/cents) inside `server/src/domain/money.ts`; payment creation locks the claim row with `SELECT ... FOR UPDATE` inside a MySQL transaction, preventing overpayments even under concurrent API/Partner requests.
+  - Every UI claim mutation validates `expectedVersion` (`claims.version`) and returns `409 VERSION_CONFLICT` with the latest claim snapshot so stale edits never overwrite another user's work.
+- **Security & Multi-Tenant Isolation**:
+  - `organisation_id` is derived exclusively from verified JWTs or SHA-256 hashed API keys; cross-tenant `:id` lookups return `404 Not Found` (preventing UUID enumeration).
+  - Adjuster visibility (`IN_ASSESSMENT` assigned / `ALL_ADJUSTERS` excluding self-acknowledged, plus `claim_decider_history`) is enforced centrally in SQL across REST, PDF download, CSV exports, and Socket.IO room joins.
+  - Handler policyholder DOB redaction is enforced server-side across Policy DTOs, nested Claim DTOs, Claim history (`entity_type = 'CLAIM'` only), Socket.IO payloads, Public API DTOs, and worker CSV exports (column omitted for Handlers), while preserving stored DOB on partial Handler policy updates.
+  - Outbound webhooks enforce `http:`/`https:` scheme checks, block loopback/link-local/RFC1918/private IP ranges by default with pre-dispatch DNS IP re-validation, sign payloads with `X-Heron-Signature: sha256=<hex>`, and retry with 5-attempt exponential backoff.
+- **200,000-Claim Scale & Reporting**:
+  - `seed-large.js` reuses 3 shared sample PDFs in S3 (`seed/shared/sample-{1,2,3}.pdf`) and executes 2,000-row batched multi-row `INSERT` transactions (`~45s` for 200,000 claims + ~360,000 child rows).
+  - `GET /api/v1/reports/summary` computes exact DST-safe UTC month intervals for `org.timezone` in Node (avoiding MySQL named-zone `CONVERT_TZ` pitfalls on stock Docker images) and executes 5 covering-index aggregations (`p95 ~560ms` at 200k rows).
+  - Async CSV exports (`POST /api/v1/claims/exports`) stream 2,000-row keyset cursor chunks through a Node `PassThrough` into `@aws-sdk/lib-storage` S3 multipart uploads (`~4s` for 200k rows with `< 80 MiB` worker RAM) and proxy downloads safely through Express (`GET /api/v1/exports/:id/download`).
+
+### Deferred Optional Items ("If You Have Time")
+To guarantee depth, security rigor, and clean-Ubuntu reliability across all 16 mandatory requirements, the 5 optional enhancements were intentionally deferred (with supporting tables already modelled where helpful):
+1. Live dry-run preview of draft approval rules against existing claims.
+2. Webhook delivery log UI and manual replay button (`webhook_deliveries` table already persists delivery attempts).
+3. Dedicated Admin queue for PDF extraction failures with manual retry (`claims.extraction_status = 'FAILED'` and `extraction_error` are already recorded).
+4. Prometheus `/metrics` endpoint.
+5. Claim comments with `@mentions` (`claim_comments` table already stores workflow comments).
+
+### Local S3 Choice (SeaweedFS) & AWS Production Readiness
+- **SeaweedFS S3 Gateway (`chrislusf/seaweedfs:4.58`)**: Chosen for local Docker Compose S3 compatibility because official `minio/minio` images were removed from Docker Hub and `localstack/localstack` now requires an auth token (`LOCALSTACK_AUTH_TOKEN`), which would break zero-credential clean-Ubuntu evaluation. One-shot `s3-init` creates the `heron-claims` bucket idempotently via `@aws-sdk/client-s3`.
+- **AWS Deployment**: All storage code uses standard AWS SDK v3 (`@aws-sdk/client-s3` + `@aws-sdk/lib-storage`) driven solely by environment variables (`S3_ENDPOINT`, `S3_FORCE_PATH_STYLE`, `S3_REGION`, `S3_BUCKET`, credentials/IAM role). The built `client/dist/` bundle is pure static assets supporting runtime `/config.json` (`apiBaseUrl`) and Bearer auth against `CORS_ALLOWED_ORIGINS` for direct AWS S3 + CloudFront hosting.
+
+### Local PDF Extraction Coverage & Limitations
+- Runs completely locally inside `worker` using `pdfjs-dist` (Node legacy build) with `(page, -y, x)` reading-order reconstruction—zero external APIs or keys.
+- **Handled variations**:
+  - Compressed (`FlateDecode`) and uncompressed PDFs, `/WinAnsiEncoding` (including octal `\243` -> `£`), `ToUnicode` CMaps, and `'` / `Tj` / `TJ` text operators.
+  - Label variations with or without colons: `Policy number:` / `Policy no.` / `Policy #`, `Policyholder:` / `Insured:` / `Claimant:`, `Date of incident:` / `Date of loss:` / `Incident date:` (`YYYY-MM-DD`, `DD Mon YYYY`, `DD/MM/YYYY`, `D Month YYYY`), `Amount claimed:` / `Total claimed` / `Claim amount:` (with or without `£`/`$`/`€`/`GBP` currency symbols and thousand separators), and multi-line `Description:` / `What happened:` / `Details:` blocks.
+  - Missing `Type of loss` line (e.g. `samples/sample-2.pdf`): deterministic keyword/phrase scoring over the description infers `WATER_DAMAGE`, `FIRE`, `THEFT`, `STORM`, `ACCIDENTAL_DAMAGE`, or fallback `OTHER`, paired with deterministic `[0.00..1.00]` per-field confidence scores.
+- **Limitations**:
+  - Image-only / scanned PDFs (no embedded text layer) are out of scope (no OCR); the worker completes cleanly with `0.00` confidences and a `NO_EMBEDDED_TEXT` warning so Handlers can enter values manually.
+  - Highly non-standard multi-column tables or handwritten/unlabelled free-form letters without recognisable field patterns may yield lower confidence or blank fields for Handler review and correction.

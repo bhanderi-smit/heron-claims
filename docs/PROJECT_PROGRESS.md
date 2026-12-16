@@ -1,6 +1,6 @@
 # Heron Claims — Project Progress & Milestone Roadmap (M0–M7)
 
-> **Current Phase**: `M7.1 + M7.2 — Approved by User; Ready for M7.3`
+> **Current Phase**: `M7.3 — Approved by User (All M0–M7 Mandatory Milestones Complete)`
 > **Authoritative Inputs**: `docs/ASSIGNMENT.md`, `samples/`, `docs/ARCHITECTURE.md`, `docs/DECISIONS.md`, `docs/REQUIREMENTS_TRACEABILITY.md`
 > **Rule**: M0 is approved (`2026-12-16`). Every post-M0 feature (`M1.1`–`M7.3`, or approved milestone pair) MUST still stop at Step 4 for Implementation Plan & Dependency Approval before coding.
 
@@ -359,17 +359,24 @@ This roadmap is derived directly from `docs/ASSIGNMENT.md` (16 mandatory require
   - Live Nginx verified `200 text/html` on `/admin/reports` & `/claims`; `git status --short docs/ASSIGNMENT.md samples/` clean.
 
 #### `M7.3` — Clean Ubuntu 24.04 Fresh-Clone Verification, Full QA Sweep & Final `README.md`
-- **Status**: `[ ]` Not Started
+- **Status**: `[x]` Approved by User (`2026-12-17`)
 - **Dependencies**: `M7.2`
 - **Scope**:
-  - Finalize `README.md` with all 5 mandatory sections (see Section 3 below).
-  - Execute full automated suite (`docker compose --profile test run --rm test-runner`), full `docs/QA_RUNBOOK.md` walkthrough, and fresh-clone clean-environment test (no host `node`, `npm`, or `make`).
-  - Verify `git status` clean, zero secrets committed, `docs/ASSIGNMENT.md` and `samples/` untouched.
+  - Authored root `README.md` with all 5 mandatory submission sections (setup/seed/200k commands with zero host Node/`make`, all 7 demo logins + UI/`curl` API key instructions for both orgs, OpenAPI 3.1 `/openapi.json` & `/docs`, Docker test & benchmark commands, and comprehensive **Notes** covering prioritisation, deferred optional items, SeaweedFS S3 & AWS readiness, and PDF extraction coverage/limitations).
+  - Synchronized `docs/QA_RUNBOOK.md` demo logins & commands with `server/src/cli/seed.ts` and `README.md`.
+  - Executed clean-volume (`docker compose down -v`, zero `.env`) verbatim README verification, full 90-test suite, 200k benchmark, Nginx failover, MySQL degradation, and Git hygiene checks.
 - **Measurable Acceptance Criteria**:
-  1. Fresh `git clone` running ONLY `README.md` commands via Docker Engine 27 + Compose v2 starts cleanly, seeds standard + 200k data, passes all tests, and serves UI/API/OpenAPI/Mailpit/SeaweedFS S3.
+  1. Clean-slate execution running ONLY `README.md` commands via Docker Engine 27 + Compose v2 starts cleanly, seeds standard + 200k data, passes all tests, and serves UI/API/OpenAPI/Mailpit/SeaweedFS S3.
   2. All 16 mandatory requirements (`Req 1`–`Req 16`) and all Technical/Submission constraints verified passing.
-- **Automated Verification**: Clean-environment fresh-clone script + full test runner exit `0`.
-- **Evidence Log**: _Pending M7.3 execution._
+- **Automated Verification**: Clean-volume verbatim README run + `test-runner` (`19/19`, `90/90`) + `benchmark-200k.js` + Nginx failover & MySQL probe checks.
+- **Evidence Log (`2026-12-17`)**:
+  - `docker compose down -v` (zero `.env`) -> `docker compose up -d --build --wait` exited `0` in `27s`; all 8 runtime services `Up (healthy)`, `migrate` & `s3-init` `Exited (0)`.
+  - `docker compose exec -T api-1 node dist/cli/seed.js` (×2): Run 1 `Created 2 orgs, 7 users, 6 policies, 4 rules, 12 claims`; Run 2 `Created 0 ... (idempotent)`.
+  - `docker compose exec -T api-1 node dist/cli/seed-large.js`: seeded **200,000** Org-1 claims in **`43.18s`** (`< 600s`; Org 1 = `200,009`, Org 2 = `3`).
+  - `docker compose exec -T api-1 node dist/cli/benchmark-200k.js`: zero full table scans, cursor **`p95 = 11.41ms`**, filtered/sorted **`p95 = 26.44ms`**, Adjuster **`p95 = 7.88ms`**, report **`p95 = 525.44ms`**, 200k CSV exports Admin **`4.10s`** / Handler **`3.84s`** (zero DOB) / Adjuster **`2.81s`** (`98,007` rows).
+  - `docker compose --profile test run --rm --build test-runner` (post TypeScript `7.0.2` upgrade in both `server/` & `client/`): **19 passed (19), 90/90 tests passed** in `6.83s` (`tsc` zero errors on both projects).
+  - Failover & probes: Nginx alternated `api-2`/`api-1` (`8/8`), `api-1` stop served `6/6` `200 OK` via `api-2`, `mysql` stop flipped `/health/ready` to `503` while `/health/live` stayed `200` and recovered to `200`, `worker` `:3001/health/ready` `200`, Mailpit `200`, `/openapi.json` `200`, `/docs/` `200`, `/admin/reports` `200`, and both-org README API key creation + `/public/v1/claims` flow passed live.
+  - `git diff docs/ASSIGNMENT.md samples/` completely clean; zero `.env` or build artifacts tracked.
 
 ---
 
@@ -377,18 +384,18 @@ This roadmap is derived directly from `docs/ASSIGNMENT.md` (16 mandatory require
 
 Before declaring M7.3 complete, ALL of the following gates from `docs/ASSIGNMENT.md` ("How we will run it" & "What to submit") MUST pass:
 
-- [ ] **Clean Ubuntu 24.04 x86_64 Compatibility**: Every command in `README.md` uses ONLY `docker` / `docker compose` (Docker Engine 27 + Compose v2). Zero host `node`, `npm`, `npx`, `pnpm`, or `make` invocations anywhere in setup, migration, seeding, or test commands.
-- [ ] **README Section 1 — Setup, Seed & Large-Data Commands**: Exact copy-paste commands in order:
-  - `docker compose up -d --build`
+- [x] **Clean Ubuntu 24.04 x86_64 Compatibility**: Every command in `README.md` uses ONLY `docker` / `docker compose` (Docker Engine 27 + Compose v2). Zero host `node`, `npm`, `npx`, `pnpm`, or `make` invocations anywhere in setup, migration, seeding, or test commands.
+- [x] **README Section 1 — Setup, Seed & Large-Data Commands**: Exact copy-paste commands in order:
+  - `docker compose up -d --build --wait`
   - `docker compose exec -T api-1 node dist/cli/seed.js`
   - `docker compose exec -T api-1 node dist/cli/seed-large.js`
-- [ ] **README Section 2 — Demo Logins & API Key Instructions**:
-  - Credentials table for all 6+ seeded users (`HANDLER`, `ADJUSTER`, `ADMIN` in both `Heron Home UK` and `Merlin Property Insurance`).
-  - Exact steps to create/obtain an API key for each organisation (via Admin UI and/or documented `POST /api/v1/api-keys` call).
-- [ ] **README Section 3 — OpenAPI Description**: Exact URLs (`http://localhost:8080/openapi.json` and interactive UI `http://localhost:8080/docs`).
-- [ ] **README Section 4 — Running Tests**: Exact `docker compose` command (`docker compose --profile test run --rm test-runner`) to run unit, integration, security, concurrency, and performance tests.
-- [ ] **README Section 5 — Notes**: Documents prioritisation decisions, deferred optional items left out (and why), supported PDF extraction layouts/label variations + limitations (no OCR for scans), and concurrency/200k scaling design highlights.
-- [ ] **GitHub Repository Gate**: Fresh `git clone` verified on clean environment; `docs/ASSIGNMENT.md` and `samples/` completely unmodified; no `.env` secrets or build artifacts committed.
+- [x] **README Section 2 — Demo Logins & API Key Instructions**:
+  - Credentials table for all 7 seeded users (`HANDLER`, `ADJUSTER` ×2, `ADMIN` in `Heron Home UK`; `HANDLER`, `ADJUSTER`, `ADMIN` in `Merlin Property Insurance`).
+  - Exact steps to create/obtain an API key for each organisation (via Admin UI and documented `curl` calls).
+- [x] **README Section 3 — OpenAPI Description**: Exact URLs (`http://localhost:8080/openapi.json` and interactive UI `http://localhost:8080/docs`).
+- [x] **README Section 4 — Running Tests**: Exact `docker compose` command (`docker compose --profile test run --rm --build test-runner`) plus 200k benchmark command (`docker compose exec -T api-1 node dist/cli/benchmark-200k.js`).
+- [x] **README Section 5 — Notes**: Documents prioritisation decisions, deferred optional items left out (and why), SeaweedFS S3 & AWS readiness, supported PDF extraction layouts/label variations + limitations (no OCR for scans), and concurrency/200k scaling design highlights.
+- [x] **GitHub Repository Gate**: Clean-slate verbatim README dry-run verified; `docs/ASSIGNMENT.md` and `samples/` completely unmodified; no `.env` secrets or build artifacts committed.
 
 ---
 

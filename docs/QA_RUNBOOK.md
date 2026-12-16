@@ -16,8 +16,8 @@ cd heron-claims
 # Default .env values work out-of-the-box for local Docker Compose QA.
 cp -n .env.example .env 2>/dev/null || true
 
-# 3. Build and start all services in detached mode
-docker compose up -d --build
+# 3. Build and start all services in detached mode and wait until healthy
+docker compose up -d --build --wait
 ```
 
 Verify all services are healthy and one-shot init containers (`migrate`, `s3-init`) exited `0`:
@@ -84,22 +84,23 @@ Canonical seeded accounts created by `dist/cli/seed.js` (kept synchronized with 
 
 | Organisation | Role | Email | Password | Intended QA Focus |
 |---|---|---|---|---|
-| **Heron Home UK** (Org 1) | `HANDLER` | `handler@heronhome.example` | `HeronDemo123!` | Upload PDFs, verify DOB masked (`••••-••-••`), link policies, acknowledge |
-| **Heron Home UK** (Org 1) | `ADJUSTER` | `adjuster@heronhome.example` | `HeronDemo123!` | View real DOB, set settlement, approve/deny/request info |
-| **Heron Home UK** (Org 1) | `ADMIN` | `admin@heronhome.example` | `HeronDemo123!` | Rules, org settings, users, API keys, webhooks, payments, reports, audit |
-| **Merlin Property Insurance** (Org 2) | `HANDLER` | `handler@merlinproperty.example` | `MerlinDemo123!` | Cross-tenant `404` isolation checks vs Org 1 |
-| **Merlin Property Insurance** (Org 2) | `ADJUSTER` | `adjuster@merlinproperty.example` | `MerlinDemo123!` | Cross-tenant adjuster isolation checks |
-| **Merlin Property Insurance** (Org 2) | `ADMIN` | `admin@merlinproperty.example` | `MerlinDemo123!` | Org 2 settings, API key creation, independent SLA/reports |
+| **Heron Home UK** (Org 1) | `HANDLER` | `handler@heronhome.test` | `HeronDemo123!` | Upload PDFs, verify DOB masked (`••••-••-••`), link policies, acknowledge |
+| **Heron Home UK** (Org 1) | `ADJUSTER` | `adjuster@heronhome.test` | `HeronDemo123!` | View real DOB, set settlement, approve/deny/request info |
+| **Heron Home UK** (Org 1) | `ADJUSTER` | `adjuster2@heronhome.test` | `HeronDemo123!` | Dual-approval (`requiredApprovals = 2`) & reassignment checks |
+| **Heron Home UK** (Org 1) | `ADMIN` | `admin@heronhome.test` | `HeronDemo123!` | Rules, org settings, users, API keys, webhooks, payments, reports, audit |
+| **Merlin Property Insurance** (Org 2) | `HANDLER` | `handler@merlinproperty.test` | `HeronDemo123!` | Cross-tenant `404` isolation checks vs Org 1 |
+| **Merlin Property Insurance** (Org 2) | `ADJUSTER` | `adjuster@merlinproperty.test` | `HeronDemo123!` | Cross-tenant adjuster isolation checks |
+| **Merlin Property Insurance** (Org 2) | `ADMIN` | `admin@merlinproperty.test` | `HeronDemo123!` | Org 2 settings, API key creation, independent SLA/reports |
 
 Quick CLI login verification (returns JWT token):
 ```bash
 ORG1_ADMIN_TOKEN=$(curl -s -X POST http://localhost:8080/api/v1/auth/login \
   -H "Content-Type: application/json" \
-  -d '{"email":"admin@heronhome.example","password":"HeronDemo123!"}' | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+  -d '{"email":"admin@heronhome.test","password":"HeronDemo123!"}' | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
 
 ORG2_ADMIN_TOKEN=$(curl -s -X POST http://localhost:8080/api/v1/auth/login \
   -H "Content-Type: application/json" \
-  -d '{"email":"admin@merlinproperty.example","password":"MerlinDemo123!"}' | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+  -d '{"email":"admin@merlinproperty.test","password":"HeronDemo123!"}' | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
 
 echo "Org1 token length: ${#ORG1_ADMIN_TOKEN}, Org2 token length: ${#ORG2_ADMIN_TOKEN}"
 ```
@@ -111,8 +112,8 @@ echo "Org1 token length: ${#ORG1_ADMIN_TOKEN}, Org2 token length: ${#ORG2_ADMIN_
 Raw API keys (`hc_live_<32hex>`) are displayed **once** upon creation.
 
 ### Option A — Via Web UI
-1. Open `http://localhost:8080`, sign in as `admin@heronhome.example` (Org 1), navigate to **Admin -> API Keys**, click **Create API Key**, choose `READ_WRITE` (or `READ_ONLY`), and copy the displayed `hc_live_...` secret.
-2. Repeat after signing in as `admin@merlinproperty.example` (Org 2).
+1. Open `http://localhost:8080`, sign in as `admin@heronhome.test` (Org 1), navigate to **Admin -> API Keys**, click **Create API Key**, choose `READ_WRITE` (or `READ_ONLY`), and copy the displayed `hc_live_...` secret.
+2. Repeat after signing in as `admin@merlinproperty.test` (Org 2).
 
 ### Option B — Via `curl`
 ```bash
@@ -213,10 +214,11 @@ curl -I "http://localhost:8080/api/v1/claims/<CLAIM_ID>/document" \
 
 ---
 
-## 10. Running the Automated Test Suite (Inside Docker)
+## 10. Running the Automated Test Suite & 200k Benchmark (Inside Docker)
 
 ```bash
-docker compose --profile test run --rm test-runner
+docker compose --profile test run --rm --build test-runner
+docker compose exec -T api-1 node dist/cli/benchmark-200k.js
 ```
 Confirms Vitest unit tests (`sample-1/2/3.pdf`, deadline/DST, 5-op rule engine, minor-unit math), real integration tests, RBAC/DOB redaction checks, concurrency races, and performance checks execute inside the Docker network with zero host Node dependencies.
 
