@@ -1,0 +1,81 @@
+# Project State — Heron Claims
+
+**Current Milestone**: `M1 (M1.1 + M1.2) — Approved by User (Ready for M2.1)`  
+**Last Updated**: `2026-12-16`  
+**Repository Path**: `d:\Projects\heron-claims`  
+**Git Branch / Baseline Commit**: `main` @ `be80ab1b2c15dcdaa4d083508afedf7b61adea6f` (`chore: initialize Heron Claims project`) + M0 docs + M1.1 & M1.2 implementation (uncommitted working tree)
+
+---
+
+## 1. Verified Repository Inventory (M0 + M1.1 + M1.2)
+
+All authoritative inputs remain completely untouched (`git diff docs/ASSIGNMENT.md samples/` clean):
+
+| Artifact | Status | Verified Details |
+|---|---|---|
+| `docs/ASSIGNMENT.md` | Preserved untouched (`12,617` bytes) | Authoritative brief: 16 mandatory requirements, 5 optional items, Technical Requirements, clean Ubuntu 24.04 + Docker 27 + Compose v2 constraint, README submission requirements. |
+| `samples/sample-1.pdf` | Preserved untouched (`897` bytes) | `%PDF-1.4`, uncompressed `/WinAnsiEncoding`, `'` operator; `HH-3318402`, Helen Marsh, `2026-11-22`, Water damage, `£2,145.00` (`\2432,145.00`). |
+| `samples/sample-2.pdf` | Preserved untouched (`827` bytes) | `%PDF-1.4`, uncompressed `/WinAnsiEncoding`, `'` operator; `Policy no. CT-4471209`, Insured Tom Whitaker, `26 Nov 2026`, `Total claimed 1,320.00` (no colon/currency, **no Type of loss line** -> `Theft` inferred from bicycle/shed description). |
+| `samples/sample-3.pdf` | Preserved untouched (`882` bytes) | `%PDF-1.4`, uncompressed `/WinAnsiEncoding`, `'` operator; `LL-5590034`, Priya Nair, `2026-11-29`, Accidental damage, `£785.40` (`\243785.40`). |
+| M0 Documentation & Skills | Created & Approved (`2026-12-16`) | `AGENTS.md`, `docs/PROJECT_STATE.md`, `docs/PROJECT_PROGRESS.md`, `docs/REQUIREMENTS_TRACEABILITY.md`, `docs/ARCHITECTURE.md`, `docs/DECISIONS.md`, `docs/TEST_STRATEGY.md`, `docs/QA_RUNBOOK.md`, `docs/AGENT_EXECUTION_GUIDE.md`, and 4 skills under `.agents/skills/`. |
+| M1.1 Compose, Nginx & Two-Project Skeleton | Implemented & Verified (`2026-12-16`) | `compose.yaml`, `.env.example`, `.gitignore`, `.dockerignore`, `infra/nginx/{Dockerfile,nginx.conf}`, `infra/seaweedfs/s3.json`, `server/` (`node:26-alpine`, Express 5, `/health/live`, `/health/ready`, `worker` `:3001`, `s3-init`, `migrate`, `test-runner`), `client/` (React 19.2.7+, Vite 8.4.4, Tailwind CSS v4 + `@tailwindcss/vite`, `react-router` v8.5.4 `createBrowserRouter`/`RouterProvider`, TanStack Query, runtime `/config.json`). |
+| M1.2 15-Table Schema & `server/src/domain/` | Implemented & Verified (`2026-12-16`) | `server/src/db/migrations/20261216000001_initial_schema.ts` (all 15 InnoDB `utf8mb4_unicode_ci` tables, `CHAR(36) ascii_general_ci` PKs/FKs, `claim_approvals.active_flag` virtual column + unique active index, all 13 `claims` 200k composite indexes), `server/src/domain/{uuid,money,enums,schemas,index}.ts`, and Vitest unit + real MySQL/Nginx integration tests (`14/14` passing in Docker `test-runner`). |
+
+---
+
+## 2. Approved M0 Decisions (Signed Off 2026-12-16)
+
+The following architectural decisions, edge-case product rules, and quota-smart execution rules in `docs/DECISIONS.md` and `docs/AGENT_EXECUTION_GUIDE.md` are **approved by the user** as of `2026-12-16`:
+
+- **Architecture Decisions (`ADR-001` through `ADR-015`)**:
+  - Runtime & Two-Project Layout: Node.js 26 LTS + TypeScript 5.x + Express 5.x + React 19.x (current stable Vite + TS) organized as two standalone projects (`server/` + `client/`), with OpenAPI-generated client types.
+  - Database: MySQL 8.4 LTS (`mysql:8.4`) + `mysql2/promise` + Knex.js + UUIDv7 (`CHAR(36)`) PKs across 15 InnoDB tables with composite 200k+ indexes.
+  - Coordination, Entrypoint & S3-Ready Frontend: Redis 8 (`redis:8-alpine`) + Nginx (`nginx:stable-alpine` serving built `client/dist/` SPA + `least_conn` API routing across `api-1`/`api-2` + sticky `ip_hash` `/socket.io/`) + S3/CloudFront-ready `client/` (`config.json` + `CORS_ALLOWED_ORIGINS`).
+  - Storage, Mail & PDF: SeaweedFS (`chrislusf/seaweedfs` S3 gateway) + one-shot `s3-init` (`server` image) + `@aws-sdk/client-s3` (with shared `seed/shared/sample-{1,2,3}.pdf` objects for 200k seed), Mailpit + BullMQ `email-notification`, and local `pdfjs-dist` extraction.
+  - Concurrency, Public API & Health: Socket.IO Redis Adapter + socket-keyed Redis presence + `claims.version` optimistic lock (`409`), `/public/v1/*` + SHA-256 keys + Redis 120 req/min sliding window + `zod-to-openapi` `/openapi.json` & `/docs`, one-shot `migrate` + `/health/live` & `/health/ready`.
+  - Frontend Libraries (`ADR-015`): TanStack Query (server state), React Context (app-only state; no Redux), React Router, React Hook Form + Zod, `socket.io-client`. Any new npm package outside `DECISIONS.md` requires explicit user approval in the feature's Implementation Plan (`AGENTS.md`).
+- **Edge-Case Product Rules (`E1` through `E12`)**:
+  - `E1`: Handler write-only DOB masking (`policyholderDob: null`, `policyholderDobMasked: "••••-••-••"`, preserving existing DOB when Handler edits other fields).
+  - `E2`: Policy linking permitted in `REPORTED`/`INFORMATION_REQUESTED`; `excess_snapshot` captured on `APPROVED`.
+  - `E3`: Editing `settlementAmount` invalidates prior approvals in the current `assessment_cycle`; `0`-payable claims settle directly via `POST /api/v1/claims/:id/settle`.
+  - `E4`: Strict `actor.id !== claim.acknowledgedByUserId` (`403`) on approval even for `ADMIN` and `NAMED_USERS`.
+  - `E5`: Ordered approval rules (`AND`/`OR`, 5 ops), `AUTO_DENY`, fallback (`1` Adjuster at `NORMAL`), `INFORMATION_REQUESTED` re-evaluation (`assessment_cycle += 1`, clears prior `settlementAmount`), calendar days for `days_from_incident_to_receipt`.
+  - `E6`: Business-day acknowledgement deadline in `org.timezone` (Sat/Sun -> Mon + `N` Mon–Fri business days at `23:59:59.999`) + 1-minute worker scan emailing all active `ADMIN`s once.
+  - `E7`–`E12`: Admin approval reassignment (`NAMED_USERS`), deterministic PDF confidence formula, `409` optimistic lock & presence, minor-unit payment math with `SELECT ... FOR UPDATE`, 120 req/min API rate limit + audit attribution, and SSRF-protected HMAC-SHA256 webhooks with 5-attempt exponential backoff.
+
+---
+
+## 3. Target Runtime Service Topology Summary (Post-M0)
+
+| Service | Image / Build | Purpose |
+|---|---|---|
+| `nginx` | Multi-stage `node:26-alpine` -> `nginx:stable-alpine` | Port `8080` entrypoint: serves `client/` React 19 SPA static bundle, proxies `/api/`, `/public/`, `/openapi.json`, `/docs`, `/health/` (`least_conn` to `api-1`, `api-2`), and `/socket.io/` (`ip_hash`). |
+| `api-1`, `api-2` | `server/` (`node:26-alpine`) | Stateless Express 5 + Socket.IO API instances (`INSTANCE_ID=api-1` / `api-2`). |
+| `worker` | `server/` (`node:26-alpine`) | BullMQ processor (`pdf-extraction`, `email-notification`, `webhook-delivery`, `csv-export`, 1-min `overdue-deadline-scan`) + port `3001` health probe. |
+| `migrate` | `server/` one-shot | Runs Knex MySQL migrations prior to `api-1`, `api-2`, and `worker` startup. |
+| `s3-init` | `server/` one-shot | Runs `node dist/cli/s3-init.js` via `@aws-sdk/client-s3` to create bucket `heron-claims` idempotently. |
+| `mysql` | `mysql:8.4` | Primary multi-tenant relational store (15 InnoDB tables). |
+| `redis` | `redis:8-alpine` | BullMQ queues, Socket.IO Redis adapter, presence hashes, Public API sliding-window rate limits. |
+| `s3` | `chrislusf/seaweedfs:4.58` | S3-compatible PDF/CSV object storage (`heron-claims` bucket initialized by `s3-init` before readiness passes). |
+| `mailpit` | `axllent/mailpit:v1.35.1` | Local SMTP catcher (`:1025`) and inspection UI/HTTP API (`:8025`). |
+| `test-runner` | `server/` (`test` target, `--profile test`) | Ephemeral Vitest unit & real integration runner inside Docker network (`docker compose --profile test run --rm test-runner`). |
+
+---
+
+## 4. Deferred Backlog Boundary
+
+Strictly excluded from Milestones `M1`–`M7` until all 16 mandatory requirements, all Technical Requirements, and clean Ubuntu 24.04 verification pass:
+1. Draft approval rule live preview against existing claims.
+2. Webhook delivery log UI and manual replay button.
+3. Admin view of PDF processing failures with retry action.
+4. Prometheus `/metrics` endpoint.
+5. Claim comments with `@mentions`.
+
+---
+
+## 5. Exact Next Allowed Action
+
+**`M1.1 + M1.2` is approved by the user (`2026-12-16`).**
+- Confirmed schema migration batch: `20261216000001_initial_schema.js` (15 tables, `claim_approvals.active_flag` virtual column, 13 `claims` indexes).
+- Confirmed runtime stack: `node:26-alpine`, Express 5, React 19.2.7+, Vite 8.4.4, Tailwind CSS v4 (`tailwindcss` + `@tailwindcss/vite`), `react-router` v8.5.4 (`createBrowserRouter` + `RouterProvider` in `client/src/router.tsx`), `mysql:8.4`, `redis:8-alpine`, `chrislusf/seaweedfs:4.58`, `axllent/mailpit:v1.35.1`, `nginx:stable-alpine`.
+- Next allowed action: open a fresh **`Normal`** chat and execute **Steps 1–3 only** for **`M2.1`** (or Pair B **`M2.1 + M2.2`** — Auth, Tenant Middleware, Org Settings, Users CRUD, Policies CRUD & Handler Write-Only DOB Redaction), stopping at **Step 4** for explicit plan & dependency approval.

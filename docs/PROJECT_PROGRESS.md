@@ -1,0 +1,364 @@
+# Heron Claims — Project Progress & Milestone Roadmap (M0–M7)
+
+> **Current Phase**: `M1 (M1.1 + M1.2) — Approved by User; Ready for M2.1`
+> **Authoritative Inputs**: `docs/ASSIGNMENT.md`, `samples/`, `docs/ARCHITECTURE.md`, `docs/DECISIONS.md`, `docs/REQUIREMENTS_TRACEABILITY.md`
+> **Rule**: M0 is approved (`2026-12-16`). Every post-M0 feature (`M1.1`–`M7.3`, or approved milestone pair) MUST still stop at Step 4 for Implementation Plan & Dependency Approval before coding.
+
+---
+
+## 1. Independently Designed Milestone Roadmap & Risk-First Rationale
+
+This roadmap is derived directly from `docs/ASSIGNMENT.md` (16 mandatory requirements, 7 technical requirements, clean Ubuntu 24.04 Docker-only evaluation constraints, and submission requirements) and verified inspection of `samples/sample-1.pdf`, `samples/sample-2.pdf`, and `samples/sample-3.pdf`.
+
+### Why This Sequence? (Risk-First Rationale)
+
+1. **M1 first (Infrastructure, Multi-API Compose, Nginx & Migrations)**: `docs/ASSIGNMENT.md` states that submissions are rejected immediately if they fail to start via exact README `docker compose` commands on a clean Ubuntu 24.04 machine with only Docker Engine 27 + Compose v2 (no host Node, no `make`), and mandates `>= 2` API containers behind one load balancer with `/health/live` and `/health/ready`. Validating `docker compose pull` & `up`, multi-stage `client/` SPA serving, Nginx `least_conn` + `ip_hash` WebSocket routing, one-shot `migrate`, `s3-init`, MySQL 8.4, Redis 8, SeaweedFS S3, Mailpit, and `/health/*` probes first eliminates late-stage deployment surprises.
+2. **M2 second (Auth, Multi-Tenancy, Org Settings, Users & Policies with DOB Privacy)**: Establishes the strict `organisation_id` tenant boundary (`404` on cross-org access), role RBAC (`HANDLER`, `ADJUSTER`, `ADMIN`), Handler DOB write-only redaction (`E1`), and `audit_logs` foundation before any claim records exist.
+3. **M3 third (Claim Upload, S3 Storage & Local PDF Extraction)**: De-risks local `pdfjs-dist` extraction early against `samples/sample-1.pdf`, `sample-2.pdf`, `sample-3.pdf` (including `/WinAnsiEncoding` `\243` -> `£`, missing `Type of loss` inference, unlabeled amounts, `DD Mon YYYY` dates) and synthetic variations (`FlateDecode`, `TJ`/`Tj` arrays, scanned PDFs), plus SeaweedFS S3 multipart upload/streaming.
+4. **M4 fourth (Approval Rules, 7-State Workflow & Business-Day Deadlines)**: Delivers the core regulated domain: ordered dynamic rules (`AND`/`OR`, 5 operators, `AUTO_DENY`, default fallback), 7-state machine, settlement-edit approval reset, `approver !== acknowledger`, business-day deadline calculation (`org.timezone`, weekend -> Monday), 1-minute overdue scanner, and all 3 Mailpit email triggers.
+5. **M5 fifth (Payments Ledger, Live Multi-API Updates, Presence & Optimistic Locking)**: Adds minor-unit payment concurrency (`SELECT ... FOR UPDATE`), `0`-payable settle, cross-instance Socket.IO fanout via `@socket.io/redis-adapter`, socket-keyed Redis presence cleanup, and `409 VERSION_CONFLICT` optimistic locking.
+6. **M6 sixth (Public Partner API, Rate Limiting, OpenAPI, Webhooks & Full Audit)**: Exposes `/public/v1/*` with SHA-256 API keys, cursor pagination (`changedSince`), Redis sliding-window `429` throttling, auto-generated `/openapi.json` + `/docs`, SSRF-safe HMAC-SHA256 webhooks with BullMQ retries, and full Audit History UI.
+7. **M7 seventh (200k Bulk Seeder, Reports, Async CSV Export, Clean Ubuntu QA & README)**: Proves production scale (`seed:large` 200,000 Org-1 claims `< 10 min`, fast indexed reports, streaming 200k S3 CSV export) and finalizes clean-Ubuntu fresh-clone verification and `README.md`.
+
+### Milestone Dependency Overview
+
+| Milestone | Scope Summary | Depends On | Independently Testable Features | Key Mandatory Coverage |
+|---|---|---|---|---|
+| **M0** | Project Discovery, Architecture, ADRs, Traceability, Roadmap, QA/Test Strategy, Skills | — | M0 Documentation & Review | Governance, ADRs 001–015, E1–E12, Req 1–16 trace |
+| **M1** | Infrastructure, Multi-API Compose (`api-1`/`api-2`), Nginx SPA/Proxy, `migrate`, `s3-init`, Healthchecks | M0 Approval | `M1.1`, `M1.2` | Tech 1–4, Clean Ubuntu Docker-only base |
+| **M2** | Auth, Org Settings, Users CRUD, Policies CRUD + Handler DOB Privacy + Audit Foundation | M1 | `M2.1`, `M2.2` | Req 1, Req 2, Req 15 (partial), Req 16 |
+| **M3** | Claim PDF Upload (`<=10MB`), SeaweedFS S3 Storage, Local `pdfjs-dist` Worker & Review/Link UI | M2 | `M3.1`, `M3.2` | Req 3, Req 4, Tech 5 |
+| **M4** | Dynamic Approval Rules, 7-State Workflow, Business-Day Deadlines, Overdue & Email Triggers | M3 | `M4.1`, `M4.2`, `M4.3` | Req 5, Req 6, Req 8, Req 9 (partial), Req 13 |
+| **M5** | Payments (`SELECT ... FOR UPDATE`), Cross-API Socket.IO Live Updates, Presence & `409` Lock | M4 | `M5.1`, `M5.2` | Req 7, Req 9 (complete), Req 10, Req 15 (payments) |
+| **M6** | Public API (`/public/v1/*`), Redis `429`, OpenAPI 3.1, SSRF-Safe Webhooks & Audit UI | M5 | `M6.1`, `M6.2` | Req 11, Req 12, Req 15 (complete) |
+| **M7** | Standard & 200k Seeders, Admin Reports, Async 200k CSV Export, Clean Ubuntu QA & README | M6 | `M7.1`, `M7.2`, `M7.3` | Req 14, Tech 6–7, Clean Ubuntu & GitHub Submission |
+
+---
+
+## 2. Detailed Feature-by-Feature Checklist (M0–M7)
+
+### M0: Discovery, Architecture, Governance & Independent Review
+- **Status**: `[x]` Deliverables authored; `[x]` Explicit User Approval (Signed off `2026-12-16`)
+- **Deliverables**: `AGENTS.md`, `docs/PROJECT_STATE.md`, `docs/PROJECT_PROGRESS.md`, `docs/REQUIREMENTS_TRACEABILITY.md`, `docs/ARCHITECTURE.md`, `docs/DECISIONS.md`, `docs/TEST_STRATEGY.md`, `docs/QA_RUNBOOK.md`, `docs/AGENT_EXECUTION_GUIDE.md`, and 4 skills in `.agents/skills/*/SKILL.md`.
+- **Gate**: Zero application code, zero `npm install`, zero Docker containers created; `docs/ASSIGNMENT.md` and `samples/` untouched; independent review & audit passed.
+
+---
+
+### M1: Infrastructure, Multi-API Compose, Nginx & Migrations
+
+#### `M1.1` — Two-Project Skeleton (`server/` + `client/`), Multi-Container Docker Compose, Nginx & Health Probes
+- **Status**: `[x]` Approved by User (`2026-12-16`)
+- **Dependencies**: M0 User Approval
+- **Scope**:
+  - Two standalone TypeScript projects: `server/` (Node 26 LTS, Express 5.x, TS 5, `src/api/`, `src/worker/`, `src/domain/`, `src/db/`, `src/cli/`, `tests/`) and `client/` (React 19.2.7+, Vite 8.4.4, Tailwind CSS v4 + `@tailwindcss/vite`, `react-router` v8.5.4 `createBrowserRouter`/`RouterProvider`, TanStack Query, TS 5, S3/CloudFront-ready static build with `/config.json`). Pinned lockfiles generated inside `node:26-alpine`.
+  - `compose.yaml` + `.env.example`: `mysql:8.4`, `redis:8-alpine`, `s3` (`chrislusf/seaweedfs:4.58`), one-shot `s3-init` (`node dist/cli/s3-init.js`), `mailpit` (`axllent/mailpit:v1.35.1`), one-shot `migrate` (`node dist/cli/migrate.js`), `api-1`, `api-2`, `worker` (`:3001` health probes), `nginx` (`nginx:stable-alpine` on `:8080`, `client_max_body_size 12m`), and `--profile test` `test-runner`.
+  - `GET /health/live` (`200 { status: "ok", instanceId }`) and `GET /health/ready` (`200 { status: "ready", checks: { mysql, redis, s3 } }` or `503`).
+  - Nginx `upstream api_backend` (`least_conn`, `api-1:3000`, `api-2:3000`, `proxy_next_upstream error timeout http_502 http_503`) and `upstream socket_backend` (`ip_hash` for `/socket.io/`).
+- **Measurable Acceptance Criteria**:
+  1. `docker compose pull` and `docker compose up -d --build` exit `0` on clean host with zero host Node/make (verifying all pinned images including `chrislusf/seaweedfs:4.58` pull cleanly).
+  2. `http://localhost:8080/` and `/claims` serve the React shell (`200 OK`, `text/html`).
+  3. `GET http://localhost:8080/health/ready` returns `200` and alternates `X-Instance-Id` across `api-1` and `api-2`.
+  4. Stopping `api-1` (`docker compose stop api-1`) keeps `GET /health/ready` returning `200` via `api-2`.
+  5. Stopping `mysql` flips `GET /health/ready` to `503` within probe timeout.
+  6. `docker compose --profile test run --rm test-runner` executes cleanly inside Docker with zero host Node/make.
+- **Automated Verification**: Compose pull + multi-stage build + round-robin `X-Instance-Id` check + `api-1` stop failover + `mysql` stop `503` + worker `:3001` probe + Mailpit `:8025` check + `test-runner` integration suite.
+- **Evidence Log (`2026-12-16`)**:
+  - `docker compose pull` & `docker compose up -d --build` exited `0`; all 8 runtime services `Up (healthy)`, `migrate` & `s3-init` `Exited (0)` (idempotent re-runs exited `0`).
+  - 10 requests to `http://localhost:8080/health/ready` alternated `api-1`/`api-2` `200 OK` (`{"mysql":"ok","redis":"ok","s3":"ok"}`).
+  - `docker compose stop api-1` -> 6/6 requests returned `200 OK` via `api-2`; after `docker compose start api-1`, both instances resumed alternating.
+  - `docker compose stop mysql` -> `/health/live` returned `200`, `/health/ready` returned `503`; after `docker compose start mysql`, `/health/ready` recovered to `200`.
+  - Worker `:3001/health/ready` returned `200`; Mailpit `:8025/api/v1/messages` returned `200`; `/`, `/claims` (`200 text/html`), `/config.json` (`200 application/json`), compiled Tailwind CSS v4 bundle verified (`200`, `11,865` bytes).
+  - *Note*: Automated Antigravity Browser subagent could not attach to Chrome (`DevToolsActivePort` not enabled on host); HTTP-level SPA/asset/deep-link checks passed and manual browser inspection is included in Step 10.
+
+#### `M1.2` — Knex Schema Migrations (All 15 Tables) & Domain Foundation (`server/src/domain/`)
+- **Status**: `[x]` Approved by User (`2026-12-16`)
+- **Dependencies**: `M1.1`
+- **Scope**:
+  - Knex configuration (`server/src/db/knexConfig.ts`) & initial migration (`server/src/db/migrations/20261216000001_initial_schema.ts`) creating all 15 MySQL 8.4 `InnoDB` (`utf8mb4_unicode_ci`) tables, `CHAR(36) ascii_general_ci` PKs/FKs, `claim_approvals.active_flag` virtual column + unique active index, and all 13 composite 200k indexes on `claims`.
+  - One-shot `migrate` service runs migrations before `api-1`, `api-2`, and `worker` start (`service_completed_successfully`).
+  - `server/src/domain/` foundation: monotonic RFC 9562 UUIDv7 generator (`uuid.ts`), exact integer minor-unit money helpers (`money.ts`), canonical enums (`enums.ts`), and shared Zod schemas (`schemas.ts`).
+- **Measurable Acceptance Criteria**:
+  1. All 15 tables, foreign keys, `active_flag` virtual column + unique index on `claim_approvals`, and composite 200k indexes exist in MySQL 8.4.
+  2. Re-running `migrate` is idempotent (no errors on already-applied migrations).
+  3. `server/src/domain/` unit tests pass for UUIDv7 monotonicity/format and minor-unit money conversion (`18450.00` <-> `1845000`).
+- **Automated Verification**: `docker compose --profile test run --rm --build test-runner` + MySQL `SHOW TABLES` & `INFORMATION_SCHEMA` checks inside Docker.
+- **Evidence Log (`2026-12-16`)**:
+  - `SHOW TABLES` confirmed all 15 domain tables + `knex_migrations`/`knex_migrations_lock`; `docker compose run --rm migrate` idempotency check printed `Schema already up to date (batch 1).`
+  - `docker compose --profile test run --rm --build test-runner` passed **3 test files, 14/14 tests** in `679ms`: `tests/unit/money.test.ts` (6), `tests/unit/uuid.test.ts` (4), `tests/integration/schema-and-health.test.ts` (4 — including real MySQL `ER_DUP_ENTRY` enforcement on duplicate active `claim_approvals` and permitting fresh approval once `invalidated_at` is set).
+
+---
+
+### M2: Auth, Multi-Tenancy, Org Settings, Users & Policies (DOB Privacy)
+
+#### `M2.1` — JWT Auth, Tenant Middleware, Org Settings & Users CRUD
+- **Status**: `[ ]` Not Started
+- **Dependencies**: `M1.2`
+- **Scope**:
+  - `POST /api/v1/auth/login` (`bcrypt` cost 10, `HS256` 8h JWT), `GET /api/v1/auth/me`.
+  - Auth & tenant middleware deriving `organisationId` exclusively from JWT (`401`/`403`), rejecting/ignoring client-supplied `organisationId`, returning `404` on cross-tenant `:id` lookups.
+  - `GET/PATCH /api/v1/organisation` (`timezone`, `currency`, `acknowledgementBusinessDays` `1..60`, `ADMIN` only for `PATCH`, writes `audit_logs`).
+  - `GET/POST/PATCH /api/v1/users` (`ADMIN` only, user `timezone`, `role`, `isActive`).
+  - React Login page, authenticated shell/navigation, Admin Org Settings & Users management views.
+- **Measurable Acceptance Criteria**:
+  1. Valid login returns JWT + user (`timezone`, `role`, `organisationId`); invalid credentials return `401`.
+  2. Non-Admin calling `PATCH /organisation` or `/users` receives `403`.
+  3. Updating `acknowledgementBusinessDays` to `0` or `61` returns `400`; valid update (`1..60`) persists and logs `audit_logs` (`ORGANISATION`).
+  4. Browser E2E: Login as Admin, update Org timezone/currency/SLA days, create a Handler user, and log in as the new Handler.
+- **Automated Verification**: Vitest + Supertest integration suite against real MySQL + Antigravity Browser check.
+- **Evidence Log**: _Pending M2.1 execution._
+
+#### `M2.2` — Policies CRUD, Handler Write-Only DOB Redaction & Audit Foundation
+- **Status**: `[ ]` Not Started
+- **Dependencies**: `M2.1`
+- **Scope**:
+  - `GET /api/v1/policies`, `POST /api/v1/policies`, `GET /api/v1/policies/:id`, `PATCH /api/v1/policies/:id`.
+  - Role-aware Policy DTO serializer (`E1`): `HANDLER` receives `policyholderDob: null` and `policyholderDobMasked: "••••-••-••"`; `ADJUSTER` and `ADMIN` receive `YYYY-MM-DD`.
+  - Preserving existing `policyholder_dob` when a `HANDLER` edits other fields (e.g., `excessAmount`) and omits DOB or submits masked placeholder; logging `POLICY_DOB_UPDATED` in `audit_logs` (visible only to `ADMIN`).
+  - React Policies list, create form, and edit drawer/page enforcing masked/write-only DOB UI for Handlers and clear DOB display for Adjusters/Admins.
+- **Measurable Acceptance Criteria**:
+  1. `HANDLER` creates policy with `policyholderDob: "1985-04-12"` (`201`), then immediately `GET /policies/:id` returns `policyholderDob: null` and `policyholderDobMasked: "••••-••-••"`.
+  2. `ADJUSTER` and `ADMIN` in the same org receive `policyholderDob: "1985-04-12"`.
+  3. `HANDLER` updates `excessAmount` omitting DOB -> stored DOB remains `"1985-04-12"`.
+  4. `HANDLER` from Org A requesting Org B policy ID receives `404`.
+  5. Browser E2E verifies Handler cannot see DOB in UI or network payload, while Adjuster/Admin can.
+- **Automated Verification**: Integration RBAC/DOB redaction test suite + cross-org `404` tests + Antigravity Browser check.
+- **Evidence Log**: _Pending M2.2 execution._
+
+---
+
+### M3: Claim Upload, S3 Storage & Local PDF Extraction
+
+#### `M3.1` — Multipart PDF Upload (`<=10MB`) to SeaweedFS S3 & `Reported` Claim Creation
+- **Status**: `[ ]` Not Started
+- **Dependencies**: `M2.2`
+- **Scope**:
+  - `POST /api/v1/claims` (`HANDLER`/`ADMIN` only, `multipart/form-data`, field `file`, `<= 10 MB`, MIME + `%PDF-` magic-byte check).
+  - Uploads PDF to SeaweedFS/S3 via `@aws-sdk/client-s3` (`S3_ENDPOINT`, `S3_FORCE_PATH_STYLE`, env-driven for AWS S3 parity).
+  - Creates `claims` row in `REPORTED` with `received_at = UTC_NOW()`, temporary `+5d` placeholder `acknowledgement_deadline_at` (until `M4.3` replaces it with the full org-timezone/weekend/business-day calculator `E6`), `extraction_status = 'PENDING'`, and enqueues BullMQ `pdf-extraction` job.
+  - `GET /api/v1/claims/:id/document` streams original PDF from S3 (tenant + Adjuster visibility enforced).
+  - `GET /api/v1/claims` (initial list with state/deadline/overdue flags) and `GET /api/v1/claims/:id`.
+- **Measurable Acceptance Criteria**:
+  1. Uploading `sample-1.pdf` as `HANDLER` returns `201` in `REPORTED` state, stores object in S3 bucket `heron-claims`, and `GET /claims/:id/document` streams valid `%PDF-` bytes.
+  2. Uploading non-PDF (`.txt` renamed `.pdf` without `%PDF-` header) returns `400`; uploading `> 10 MB` returns `413`.
+  3. `ADJUSTER` calling `POST /api/v1/claims` receives `403`.
+- **Automated Verification**: Integration multipart + SeaweedFS S3 object + magic-byte/size rejection tests.
+- **Evidence Log**: _Pending M3.1 execution._
+
+#### `M3.2` — Local `pdfjs-dist` Extraction Worker, Confidence Scoring & Claim Review UI
+- **Status**: `[ ]` Not Started
+- **Dependencies**: `M3.1`
+- **Scope**:
+  - `server/src/worker/` `pdf-extraction` consumer using `pdfjs-dist` (Node legacy build) with `(page, -y, x)` coordinate sorting, `/WinAnsiEncoding` (`\243` -> `£`), `FlateDecode`, and `TJ`/`Tj` decoding.
+  - Deterministic field extractor (`policyNumber`, `policyholderName`, `dateOfIncident`, `amountClaimed`, `description`, `typeOfLoss` + keyword inference) and `[0.00, 1.00]` confidence scorer (`E8`).
+  - Graceful fallback for scanned/no-text PDFs (`COMPLETED` with `0.00` confidences + `NO_EMBEDDED_TEXT`).
+  - Emits `claim:extraction_completed` (wired for M5 Socket.IO; DB status polls cleanly in M3).
+  - `PATCH /api/v1/claims/:id` (`HANDLER`/`ADMIN` in `REPORTED`/`INFORMATION_REQUESTED`) to correct extracted values and link `policyId`.
+  - React Claim Upload modal/page, extraction status indicator, confidence badges, side-by-side PDF viewer/download + editable extraction form + policy selector.
+- **Measurable Acceptance Criteria**:
+  1. `sample-1.pdf` extracts `HH-3318402`, `Helen Marsh`, `2026-11-22`, `WATER_DAMAGE`, `2145.00`.
+  2. `sample-2.pdf` extracts `CT-4471209`, `Tom Whitaker`, `2026-11-26`, `1320.00`, and infers `THEFT` (`0.55–0.85` confidence) from `"bicycle was taken from the locked shed"`.
+  3. `sample-3.pdf` extracts `LL-5590034`, `Priya Nair`, `2026-11-29`, `ACCIDENTAL_DAMAGE`, `785.40`.
+  4. Synthetic compressed (`FlateDecode`), multi-line, missing-field, and image-only/empty-text PDFs extract deterministically without crashing the worker, and `pdfjs-dist` ESM / legacy Node build loads cleanly inside the `node:26-alpine` `worker` and `test-runner` containers.
+  5. Browser E2E: Handler uploads `sample-2.pdf`, sees `Theft` suggestion + confidence scores, edits/links policy, and saves.
+- **Automated Verification**: Vitest unit tests on `sample-1/2/3.pdf` + synthetic PDFs + real worker/S3 (`node:26-alpine`) integration test + Antigravity Browser check.
+- **Evidence Log**: _Pending M3.2 execution._
+
+---
+
+### M4: Approval Rules, Workflow State Machine & Business-Day Deadlines
+
+#### `M4.1` — Dynamic Approval Rules CRUD, Reordering & Ordered Rule Evaluator
+- **Status**: `[ ]` Not Started
+- **Dependencies**: `M3.2`
+- **Scope**:
+  - `server/src/domain/` deterministic rule engine: `AND`/`OR` combinators, 5 operators (`EQUALS`, `DOES_NOT_EQUAL`, `GREATER_THAN`, `LESS_THAN`, `IS_ONE_OF`), 4 fields (`amount_claimed`, `type_of_loss`, `cover_type`, `days_from_incident_to_receipt`), ascending `priority_order`, first-match-wins, `AUTO_DENY` vs `REQUIRE_APPROVAL` (`1..3` from `ALL_ADJUSTERS`/`ALL_ADMINS`/`NAMED_USERS`, priority `LOW`/`NORMAL`/`HIGH`/`URGENT`), and default fallback (`1` `ALL_ADJUSTERS` `NORMAL`).
+  - `GET/POST/PATCH/DELETE /api/v1/approval-rules` and `PUT /api/v1/approval-rules/reorder` (`ADMIN` only, audited in `audit_logs`).
+  - React Admin Approval Rules builder UI (add, edit, reorder, toggle active, delete).
+- **Measurable Acceptance Criteria**:
+  1. Unit matrix passes for all 5 operators, `AND`/`OR`, missing `incident_date` (`days_from_incident_to_receipt` -> `false`), priority ordering (first match wins), `AUTO_DENY`, and 0-match fallback.
+  2. Non-Admin requests to `/approval-rules` return `403`.
+  3. Browser E2E: Admin creates 2 ordered rules, reorders them, toggles one off, and verifies persistence + audit entry.
+- **Automated Verification**: Exhaustive Vitest rule-engine unit tests + API integration tests + Antigravity Browser check.
+- **Evidence Log**: _Pending M4.1 execution._
+
+#### `M4.2` — 7-State Workflow Transitions, Approver ≠ Acknowledger & Reassignment
+- **Status**: `[ ]` Not Started
+- **Dependencies**: `M4.1`
+- **Scope**:
+  - Endpoints: `/acknowledge` (`422 POLICY_REQUIRED` if no `policy_id`), `/settlement`, `/approve`, `/deny`, `/request-info`, `/respond-info`, `/reassign`.
+  - Enforces: `actor.id !== claim.acknowledgedByUserId` on `/approve` (`403 APPROVER_CANNOT_BE_ACKNOWLEDGER`, even for `ADMIN`); `settlementAmount` edit while `IN_ASSESSMENT` invalidates all prior approvals in current `assessment_cycle`; `respond-info` increments `assessment_cycle`, clears `settlementAmount`, and re-evaluates approval rules; `reassign` (`ADMIN` only) updates `claim_approver_assignments` (`NAMED_USERS`) and rejects `required_approvals_count > approverUserIds.length` with `400`.
+  - Updates `claim_decider_history` and enforces Adjuster visibility SQL predicate on `GET /claims` & `GET /claims/:id`.
+  - React Claim Detail workflow actions bar, settlement input, approval progress tracker, comments/info-request thread, and Admin reassignment modal.
+- **Measurable Acceptance Criteria**:
+  1. Acknowledger (including `ADMIN`) attempting `POST /approve` receives `403 APPROVER_CANNOT_BE_ACKNOWLEDGER`.
+  2. Claim requiring 2 approvals stays `IN_ASSESSMENT` after 1 approval; editing `settlementAmount` invalidates that approval (`invalidated_at IS NOT NULL`); 2 fresh approvals from distinct users transition claim to `APPROVED` and snapshot `excess_snapshot` & `amount_payable`.
+  3. `request-info` -> `INFORMATION_REQUESTED` -> `respond-info` re-evaluates rules and increments `assessment_cycle`.
+  4. Adjuster cannot read claims in `REPORTED` or claims assigned only to other `NAMED_USERS`, unless present in `claim_decider_history`.
+- **Automated Verification**: Vitest state-machine unit tests + integration lifecycle/RBAC tests + Antigravity Browser multi-role E2E.
+- **Evidence Log**: _Pending M4.2 execution._
+
+#### `M4.3` — Business-Day Deadlines, 1-Min Overdue Worker & All 3 Email Triggers
+- **Status**: `[ ]` Not Started
+- **Dependencies**: `M4.2`
+- **Scope**:
+  - `server/src/domain/` business-day deadline calculator (`E6`): evaluates `received_at` in `org.timezone`, Saturday -> Monday (`+2d`), Sunday -> Monday (`+1d`), adds `N` Mon–Fri business days, sets `23:59:59.999` org-local -> UTC `acknowledgement_deadline_at`.
+  - BullMQ repeatable job `overdue-deadline-scan` (`* * * * *`) in `server/src/worker/`: atomically claims `REPORTED` claims past deadline (`overdue_notified_at IS NULL`) and sends `ACKNOWLEDGEMENT_OVERDUE` email to all active `ADMIN`s in that org.
+  - BullMQ `email-notification` queue + Nodemailer -> Mailpit for all 3 triggers: (1) `APPROVAL_REQUIRED` (on entering `IN_ASSESSMENT` or reassignment), (2) `CLAIM_DENIED_OR_INFO_REQUESTED` (to `acknowledged_by_user_id`), (3) `ACKNOWLEDGEMENT_OVERDUE` (to org `ADMIN`s).
+  - React Claim List & Detail overdue badges + deadline countdown/display.
+- **Measurable Acceptance Criteria**:
+  1. Unit tests verify Friday/Saturday/Sunday receipt, `Europe/London` & `America/New_York` DST spring-forward/fall-back transitions, and custom `N` (`1..60`).
+  2. Integration test against real Mailpit API (`http://mailpit:8025/api/v1/messages`) confirms delivery & recipients for all 3 triggers, and confirms overdue notification fires **once** (`overdue_notified_at` prevents duplicate emails on subsequent 1-min ticks).
+- **Automated Verification**: Vitest deadline unit suite + real Mailpit integration test + Antigravity Browser check for overdue badge.
+- **Evidence Log**: _Pending M4.3 execution._
+
+---
+
+### M5: Payments Ledger, Live Multi-API Updates, Presence & Optimistic Locking
+
+#### `M5.1` — Payments Ledger (`SELECT ... FOR UPDATE`), `0`-Payable Settle & Claim List Completeness
+- **Status**: `[ ]` Not Started
+- **Dependencies**: `M4.3`
+- **Scope**:
+  - Minor-unit payment calculations (`E10`), `POST /api/v1/claims/:id/payments` (`ADMIN` only in App API) inside MySQL transaction with `SELECT ... FOR UPDATE` on `claims` row.
+  - Rejects `amount <= 0` (`422 INVALID_PAYMENT_AMOUNT`) and overpayment (`422 PAYMENT_EXCEEDS_PAYABLE`).
+  - Transitions `APPROVED` -> `PARTLY_PAID` on partial payment, and -> `SETTLED` (`settled_at = UTC_NOW()`) when `total_paid === amount_payable`.
+  - `POST /api/v1/claims/:id/settle` (`ADMIN` only) marks `APPROVED` claims with `amount_payable === 0` as `SETTLED`.
+  - Complete `GET /api/v1/claims` filters (`status`, `approverId`, `typeOfLoss`, `policyId`, `receivedFrom`, `receivedTo`, `overdueOnly`), sorting, keyset + bounded numbered pagination, and React Payments UI.
+- **Measurable Acceptance Criteria**:
+  1. 5 concurrent internal payment transactions (`SELECT ... FOR UPDATE`) totaling `> amount_payable` never exceed `amount_payable` (`2 x success`, `3 x PAYMENT_EXCEEDS_PAYABLE`), and concurrent App `POST /api/v1/claims/:id/payments` calls with the same `expectedVersion` enforce `409 VERSION_CONFLICT` (`VERSION_CONFLICT` + `currentClaim`).
+  2. When `excess >= settlementAmount`, `amountPayable === 0.00` and `/settle` transitions directly to `SETTLED`.
+  3. All Claim List filters, sorts, and pagination modes work accurately and log payment entries in `audit_logs`.
+- **Automated Verification**: Integration tests + 5-way `SELECT ... FOR UPDATE` payment race + App `409` `expectedVersion` race test + Antigravity Browser payment & filter check.
+- **Evidence Log**: _Pending M5.1 execution._
+
+#### `M5.2` — Socket.IO Redis Adapter Live Updates, Presence & `409` Optimistic Locking
+- **Status**: `[ ]` Not Started
+- **Dependencies**: `M5.1`
+- **Scope**:
+  - Socket.IO server attached to both `api-1` and `api-2` with `@socket.io/redis-adapter`, JWT handshake auth, strict role-scoped rooms (`org:{orgId}:staff`, `org:{orgId}:all_adjusters`, `user:{userId}`, authorized `claim:{claimId}`).
+  - Redis socket-keyed presence hash `presence:claim:{claimId}` (45s TTL, 15s client heartbeat, immediate `HDEL` on `claim:leave` and `disconnect` -> emits `claim:presence_updated`).
+  - `expectedVersion` enforcement across all claim mutation endpoints returning `409 VERSION_CONFLICT` with `currentClaim`.
+  - React Socket.IO client hook updating Claim List & Claim Detail live without reload, rendering active viewer badges, and showing a non-destructive conflict banner ("Reload latest changes") on `409`.
+- **Measurable Acceptance Criteria**:
+  1. Client A connected to `api-1` receives `claim:updated` within `< 1s` when a mutation is submitted to `api-2`.
+  2. Handler connected via WS never receives `policyholderDob` in any event payload; Adjuster cannot join `claim:{id}` for unpermitted claims.
+  3. Concurrent `PATCH` with stale `expectedVersion` returns `409` without overwriting newer data.
+  4. Closing tab / disconnecting removes viewer from `presence:claim:{claimId}` immediately.
+- **Automated Verification**: Multi-API (`api-1` vs `api-2`) Socket.IO fanout test + `409` conflict race test + two-tab Antigravity Browser live-update/presence/conflict verification.
+- **Evidence Log**: _Pending M5.2 execution._
+
+---
+
+### M6: Public Partner API, Rate Limiting, OpenAPI, Webhooks & Full Audit
+
+#### `M6.1` — API Keys, `/public/v1/*`, Cursor Pagination, Redis `429` Rate Limit & OpenAPI 3.1
+- **Status**: `[ ]` Not Started
+- **Dependencies**: `M5.2`
+- **Scope**:
+  - `GET/POST /api/v1/api-keys`, `POST /api/v1/api-keys/:id/revoke` (`ADMIN` only; `hc_live_<32hex>` displayed once; SHA-256 hash stored; audited).
+  - `/public/v1/*`: `GET /claims` (`status`, `changedSince`, opaque base64url `(updatedAt, id)` cursor, `limit` 1..100), `GET /claims/:id`, `POST /claims` (`READ_WRITE`, PDF `<=10MB`, optional `externalReference` with `409` duplicate guard), `POST /claims/:id/payments` (`READ_WRITE`, `SELECT ... FOR UPDATE`).
+  - Atomic Redis Lua sliding-window rate limiter (`120 req/min/key` default) returning `429` + `Retry-After` + `X-RateLimit-*` headers.
+  - `GET /openapi.json` (OpenAPI 3.1 generated from shared Zod schemas via `zod-to-openapi`) + `GET /docs` (interactive Swagger UI / Scalar).
+  - React Admin API Keys management page.
+- **Measurable Acceptance Criteria**:
+  1. `READ_ONLY` key gets `403` on `POST /public/v1/claims` and `POST /public/v1/claims/:id/payments`; revoked key gets `401`.
+  2. 121st request within 60s returns `429` with `Retry-After` header.
+  3. Cursor pagination traverses all pages with zero duplicates/gaps even with concurrent updates.
+  4. `GET /openapi.json` validates cleanly as OpenAPI 3.1 and `GET /docs` loads in browser.
+  5. Audit log records `actor_type = 'API_KEY'` and `actor_api_key_id` for Public API writes.
+  6. 5 concurrent `POST /public/v1/claims/:id/payments` requests (no `expectedVersion`, incrementing `claims.version` inside `SELECT ... FOR UPDATE`) totaling `> amount_payable` yield `2 x 201` + `3 x 422 PAYMENT_EXCEEDS_PAYABLE` without exceeding `amount_payable`.
+- **Automated Verification**: Public API integration suite (including 5-way `POST /public/v1/claims/:id/payments` concurrency race) + OpenAPI validator + Antigravity Browser check of `/docs` and Admin API Keys UI.
+- **Evidence Log**: _Pending M6.1 execution._
+
+#### `M6.2` — SSRF-Safe HMAC Webhooks, BullMQ Retries & Admin Audit History UI
+- **Status**: `[ ]` Not Started
+- **Dependencies**: `M6.1`
+- **Scope**:
+  - `GET/POST/PATCH/DELETE /api/v1/webhooks` (`ADMIN` only, returns secret once on create).
+  - SSRF protection (`E12`): blocks loopback, link-local, RFC1918/Docker-private IPs & `localhost` by default (`WEBHOOK_ALLOW_PRIVATE_NETWORKS=true` opt-in for local test receiver), with DNS-resolution re-check in worker prior to HTTP dispatch.
+  - BullMQ `webhook-delivery` queue emitting `claim.status_changed`, `claim.approved`, `claim.payment_recorded` signed with `X-Heron-Signature: sha256=<hex>`, 10s timeout, 5-attempt exponential backoff (`5s, 30s, 2m, 10m, 30m`), recording status in `webhook_deliveries`.
+  - `GET /api/v1/audit-logs` (`ADMIN` only, filters by `entityType`, `entityId`, `from`, `to`, cursor pagination).
+  - React Admin Webhooks UI + Admin Audit History page + Claim Detail `History` tab.
+- **Measurable Acceptance Criteria**:
+  1. Local HTTP receiver verifies valid `X-Heron-Signature` HMAC-SHA256 for all 3 event types and verifies retry attempt after simulated `500` response.
+  2. Registering `http://127.0.0.1:9000/hook` or `http://169.254.169.254/latest` fails with `400` when `WEBHOOK_ALLOW_PRIVATE_NETWORKS=false`.
+  3. Audit History UI displays changes for claims, rules, API keys, payments, and policy DOB updates with API key attribution where applicable.
+- **Automated Verification**: Integration webhook + HMAC + SSRF + retry tests + Antigravity Browser check.
+- **Evidence Log**: _Pending M6.2 execution._
+
+---
+
+### M7: Reports, 200k CSV Export, Standard & 200k Bulk Seeders, Full QA & README
+
+#### `M7.1` — Standard Seed & 200,000-Claim Bulk Seed CLIs
+- **Status**: `[ ]` Not Started
+- **Dependencies**: `M6.2`
+- **Scope**:
+  - `server/src/cli/seed.ts` (`dist/cli/seed.js`): idempotently seeds 2 organisations (`Heron Home UK`, `Merlin Property Insurance`), `>=1` user of every role (`HANDLER`, `ADJUSTER`, `ADMIN`) per org, policies (`HH-`/`CT-`/`LL-`), approval rules, and claims across all 7 states backed by `samples/sample-{1,2,3}.pdf` uploaded to S3.
+  - `server/src/cli/seed-large.ts` (`dist/cli/seed-large.js`): uploads/reuses 3 shared sample PDFs (`seed/shared/sample-{1,2,3}.pdf`) in S3 and bulk-inserts **200,000 claims** into Org 1 (`Heron Home UK`) via 2,000-row batched `INSERT`s across all 7 states with multi-month `received_at`, `acknowledged_at`, `approved_at`, and `settled_at` timestamps (plus supporting `claim_approvals` / `payments` / `claim_decider_history` rows) so monthly SLA, financials, and settlement reports have realistic multi-month cohorts.
+- **Measurable Acceptance Criteria**:
+  1. `docker compose exec -T api-1 node dist/cli/seed.js` succeeds idempotently (running twice produces no duplicate errors).
+  2. `docker compose exec -T api-1 node dist/cli/seed-large.js` inserts 200,000 claims into Org 1 in **`< 600s`**.
+  3. Org 2 (`Merlin Property Insurance`) claim count remains isolated from Org 1's 200k seed.
+- **Automated Verification**: Timed CLI run inside Docker + SQL `COUNT(*)` verification per org & status.
+- **Evidence Log**: _Pending M7.1 execution._
+
+#### `M7.2` — Admin Reports (Date-Range Cohorts) & Async 200k S3 CSV Export
+- **Status**: `[ ]` Not Started
+- **Dependencies**: `M7.1`
+- **Scope**:
+  - `GET /api/v1/reports/summary?from=&to=` (`ADMIN` only): `byState`, `byTypeOfLoss`, `acknowledgementSlaByMonth`, `financialsByMonth`, `averageDaysToSettle` using exact org-local date bounds, UTC conversion, and covering indexes.
+  - `POST /api/v1/claims/exports` (`202 { exportJob }`), BullMQ `csv-export` worker streaming 2,000-row keyset chunks (`(received_at, id)`) directly to S3 via `@aws-sdk/lib-storage` `Upload` and emitting `export:ready`, `GET /api/v1/exports/:id`, `GET /api/v1/exports/:id/download` (API-proxied stream; Handler export omits DOB; Adjuster export enforces Adjuster scope).
+  - React Admin Reports dashboard (date range picker + tables/charts) + Claim List "Export CSV" button with live `export:ready` download link.
+- **Measurable Acceptance Criteria**:
+  1. Report metrics match exact SQL/minor-unit expectations across timezone/month boundaries and exclude `pendingWithinSlaCount` from SLA denominator while counting overdue unacknowledged claims as missed.
+  2. On 200k claims: claim list filter/sort `p95 < 500ms`, report summary `p95 < 1500ms`, async 200k CSV export finishes in `< 60s` and downloads cleanly with `200,000` data rows.
+  3. Handler CSV export contains zero `policyholder_dob` values; Adjuster CSV export contains only Adjuster-visible claims.
+- **Automated Verification**: Integration report accuracy tests + 200k performance benchmark (`EXPLAIN` + `p95` + export timing) + Antigravity Browser check.
+- **Evidence Log**: _Pending M7.2 execution._
+
+#### `M7.3` — Clean Ubuntu 24.04 Fresh-Clone Verification, Full QA Sweep & Final `README.md`
+- **Status**: `[ ]` Not Started
+- **Dependencies**: `M7.2`
+- **Scope**:
+  - Finalize `README.md` with all 5 mandatory sections (see Section 3 below).
+  - Execute full automated suite (`docker compose --profile test run --rm test-runner`), full `docs/QA_RUNBOOK.md` walkthrough, and fresh-clone clean-environment test (no host `node`, `npm`, or `make`).
+  - Verify `git status` clean, zero secrets committed, `docs/ASSIGNMENT.md` and `samples/` untouched.
+- **Measurable Acceptance Criteria**:
+  1. Fresh `git clone` running ONLY `README.md` commands via Docker Engine 27 + Compose v2 starts cleanly, seeds standard + 200k data, passes all tests, and serves UI/API/OpenAPI/Mailpit/SeaweedFS S3.
+  2. All 16 mandatory requirements (`Req 1`–`Req 16`) and all Technical/Submission constraints verified passing.
+- **Automated Verification**: Clean-environment fresh-clone script + full test runner exit `0`.
+- **Evidence Log**: _Pending M7.3 execution._
+
+---
+
+## 3. README & GitHub Submission Gates (Mandatory Checklist)
+
+Before declaring M7.3 complete, ALL of the following gates from `docs/ASSIGNMENT.md` ("How we will run it" & "What to submit") MUST pass:
+
+- [ ] **Clean Ubuntu 24.04 x86_64 Compatibility**: Every command in `README.md` uses ONLY `docker` / `docker compose` (Docker Engine 27 + Compose v2). Zero host `node`, `npm`, `npx`, `pnpm`, or `make` invocations anywhere in setup, migration, seeding, or test commands.
+- [ ] **README Section 1 — Setup, Seed & Large-Data Commands**: Exact copy-paste commands in order:
+  - `docker compose up -d --build`
+  - `docker compose exec -T api-1 node dist/cli/seed.js`
+  - `docker compose exec -T api-1 node dist/cli/seed-large.js`
+- [ ] **README Section 2 — Demo Logins & API Key Instructions**:
+  - Credentials table for all 6+ seeded users (`HANDLER`, `ADJUSTER`, `ADMIN` in both `Heron Home UK` and `Merlin Property Insurance`).
+  - Exact steps to create/obtain an API key for each organisation (via Admin UI and/or documented `POST /api/v1/api-keys` call).
+- [ ] **README Section 3 — OpenAPI Description**: Exact URLs (`http://localhost:8080/openapi.json` and interactive UI `http://localhost:8080/docs`).
+- [ ] **README Section 4 — Running Tests**: Exact `docker compose` command (`docker compose --profile test run --rm test-runner`) to run unit, integration, security, concurrency, and performance tests.
+- [ ] **README Section 5 — Notes**: Documents prioritisation decisions, deferred optional items left out (and why), supported PDF extraction layouts/label variations + limitations (no OCR for scans), and concurrency/200k scaling design highlights.
+- [ ] **GitHub Repository Gate**: Fresh `git clone` verified on clean environment; `docs/ASSIGNMENT.md` and `samples/` completely unmodified; no `.env` secrets or build artifacts committed.
+
+---
+
+## 4. Deferred Backlog (Strictly Separated)
+
+Per `docs/ASSIGNMENT.md` ("If you have time") and M0 governance rules, these 5 optional enhancements are **strictly out of scope** during M1–M7 until all 16 mandatory requirements and clean Ubuntu submission gates pass 100%:
+
+| Deferred ID | Optional Enhancement (`docs/ASSIGNMENT.md`) | Schema / Architecture Readiness |
+|---|---|---|
+| **DEF-1** | Previewing which existing claims a draft approval rule would match before saving it | Rule evaluator in `server/src/domain/` can run read-only dry-run query once M4.1 & M7.3 complete. |
+| **DEF-2** | Webhook delivery log UI with manual replay button | `webhook_deliveries` table (M1.2/M6.2) already persists `status`, `attempt_count`, `last_http_status`, `last_error`, and `payload_json`. |
+| **DEF-3** | Admin view of PDF processing failures with retry action | `claims.extraction_status` (`FAILED`) and `extraction_error` already stored in `claims` table. |
+| **DEF-4** | Prometheus `/metrics` endpoint | Can be added cleanly to Express `/metrics` without altering `/health/*` or Nginx routes. |
+| **DEF-5** | Claim comments with `@mentions` | `claim_comments` table already exists; mention parsing + notification hook can be layered cleanly after M7.3. |
