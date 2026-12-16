@@ -319,32 +319,70 @@ export const listPoliciesQuerySchema = z.object({
 const CLAIM_SORT_FIELDS = ['receivedAt', 'amountClaimed', 'acknowledgementDeadlineAt'] as const;
 const SORT_DIRECTIONS = ['asc', 'desc'] as const;
 
-export const listClaimsQuerySchema = z.object({
-  status: claimStatusSchema.optional(),
-  approverId: uuidV7Schema.optional(),
-  typeOfLoss: typeOfLossSchema.optional(),
-  policyId: uuidV7Schema.optional(),
-  extractionStatus: extractionStatusSchema.optional(),
-  overdueOnly: z
-    .enum(['true', 'false'])
-    .optional()
-    .transform((v) => (v === undefined ? undefined : v === 'true')),
-  q: z
-    .string()
-    .trim()
-    .max(200)
-    .optional()
-    .transform((v) => (v && v.length > 0 ? v : undefined)),
-  sortBy: z.enum(CLAIM_SORT_FIELDS).default('receivedAt'),
-  sortDir: z.enum(SORT_DIRECTIONS).default('desc'),
-  cursor: z
-    .string()
-    .trim()
-    .max(256)
-    .optional()
-    .transform((v) => (v && v.length > 0 ? v : undefined)),
-  limit: z.coerce.number().int().min(1).max(100).default(25),
-});
+const optionalIsoDateQuery = z
+  .string()
+  .trim()
+  .optional()
+  .transform((v) => (v && v.length > 0 ? v : undefined))
+  .pipe(isoDateSchema.optional());
+
+export const listClaimsQuerySchema = z
+  .object({
+    status: claimStatusSchema.optional(),
+    approverId: uuidV7Schema.optional(),
+    typeOfLoss: typeOfLossSchema.optional(),
+    policyId: uuidV7Schema.optional(),
+    extractionStatus: extractionStatusSchema.optional(),
+    receivedFrom: optionalIsoDateQuery,
+    receivedTo: optionalIsoDateQuery,
+    overdueOnly: z
+      .enum(['true', 'false'])
+      .optional()
+      .transform((v) => (v === undefined ? undefined : v === 'true')),
+    q: z
+      .string()
+      .trim()
+      .max(200)
+      .optional()
+      .transform((v) => (v && v.length > 0 ? v : undefined)),
+    sortBy: z.enum(CLAIM_SORT_FIELDS).default('receivedAt'),
+    sortDir: z.enum(SORT_DIRECTIONS).default('desc'),
+    cursor: z
+      .string()
+      .trim()
+      .max(256)
+      .optional()
+      .transform((v) => (v && v.length > 0 ? v : undefined)),
+    limit: z.coerce.number().int().min(1).max(100).default(25),
+    page: z.coerce
+      .number()
+      .int('page must be an integer')
+      .min(1, 'page must be between 1 and 100')
+      .max(100, 'page must be between 1 and 100 (use cursor pagination for deeper navigation)')
+      .optional(),
+    pageSize: z.coerce
+      .number()
+      .int('pageSize must be an integer')
+      .min(1, 'pageSize must be between 1 and 100')
+      .max(100, 'pageSize must be between 1 and 100')
+      .optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (data.cursor !== undefined && data.page !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['page'],
+        message: 'Cannot combine cursor and page parameters in the same request',
+      });
+    }
+    if (data.receivedFrom && data.receivedTo && data.receivedFrom > data.receivedTo) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['receivedFrom'],
+        message: 'receivedFrom must be on or before receivedTo',
+      });
+    }
+  });
 
 function nullableTrimmedString(maxLen: number) {
   return z
@@ -695,4 +733,41 @@ export const reassignApproversSchema = z.object({
     .array(uuidV7Schema)
     .min(1, 'At least one approver user must be selected')
     .transform((arr) => Array.from(new Set(arr))),
+});
+
+// -----------------------------------------------------------------------------
+// M5.1 Request Schemas (Payments Ledger & Zero-Payable Settlement)
+// -----------------------------------------------------------------------------
+
+/**
+ * Parses a decimal string or finite number (<= 2 decimal places) without rejecting <= 0
+ * so payment handlers can return the exact domain error 422 INVALID_PAYMENT_AMOUNT (E10).
+ */
+export const decimalMoneyInputSchema = z
+  .union([z.string(), z.number()])
+  .transform((val, ctx): string => {
+    try {
+      return fromMinorUnits(toMinorUnits(val));
+    } catch (err) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: err instanceof Error ? err.message : 'Invalid money amount',
+      });
+      return z.NEVER;
+    }
+  });
+
+export const recordPaymentSchema = z.object({
+  expectedVersion: expectedVersionField,
+  amount: decimalMoneyInputSchema,
+  paymentReference: z
+    .string()
+    .trim()
+    .min(1, 'Payment reference is required')
+    .max(120, 'Payment reference must be at most 120 characters'),
+  paymentDate: isoDateSchema.optional(),
+});
+
+export const settleClaimSchema = z.object({
+  expectedVersion: expectedVersionField,
 });

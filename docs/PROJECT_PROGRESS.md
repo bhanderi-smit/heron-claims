@@ -1,6 +1,6 @@
 # Heron Claims — Project Progress & Milestone Roadmap (M0–M7)
 
-> **Current Phase**: `M4 (M4.1 + M4.2 + M4.3) — Approved by User; Ready for M5.1 + M5.2`
+> **Current Phase**: `M5 (M5.1 + M5.2) — Approved by User; Ready for M6.1 + M6.2`
 > **Authoritative Inputs**: `docs/ASSIGNMENT.md`, `samples/`, `docs/ARCHITECTURE.md`, `docs/DECISIONS.md`, `docs/REQUIREMENTS_TRACEABILITY.md`
 > **Rule**: M0 is approved (`2026-12-16`). Every post-M0 feature (`M1.1`–`M7.3`, or approved milestone pair) MUST still stop at Step 4 for Implementation Plan & Dependency Approval before coding.
 
@@ -236,36 +236,40 @@ This roadmap is derived directly from `docs/ASSIGNMENT.md` (16 mandatory require
 ### M5: Payments Ledger, Live Multi-API Updates, Presence & Optimistic Locking
 
 #### `M5.1` — Payments Ledger (`SELECT ... FOR UPDATE`), `0`-Payable Settle & Claim List Completeness
-- **Status**: `[ ]` Not Started
+- **Status**: `[x]` Approved by User (`2026-12-16`)
 - **Dependencies**: `M4.3`
 - **Scope**:
-  - Minor-unit payment calculations (`E10`), `POST /api/v1/claims/:id/payments` (`ADMIN` only in App API) inside MySQL transaction with `SELECT ... FOR UPDATE` on `claims` row.
-  - Rejects `amount <= 0` (`422 INVALID_PAYMENT_AMOUNT`) and overpayment (`422 PAYMENT_EXCEEDS_PAYABLE`).
-  - Transitions `APPROVED` -> `PARTLY_PAID` on partial payment, and -> `SETTLED` (`settled_at = UTC_NOW()`) when `total_paid === amount_payable`.
-  - `POST /api/v1/claims/:id/settle` (`ADMIN` only) marks `APPROVED` claims with `amount_payable === 0` as `SETTLED`.
-  - Complete `GET /api/v1/claims` filters (`status`, `approverId`, `typeOfLoss`, `policyId`, `receivedFrom`, `receivedTo`, `overdueOnly`), sorting, keyset + bounded numbered pagination, and React Payments UI.
+  - Minor-unit payment calculations (`E10`), shared transactional `recordClaimPayment` (`server/src/api/services/payments.ts`), `POST /api/v1/claims/:id/payments` (`ADMIN` only in App API) inside MySQL transaction with `SELECT ... FOR UPDATE` on `claims` row, rejecting `amount <= 0` (`422 INVALID_PAYMENT_AMOUNT`), future `paymentDate > localToday(org.timezone)` (`422 INVALID_PAYMENT_DATE`), and overpayment (`422 PAYMENT_EXCEEDS_PAYABLE`), transitioning `APPROVED` -> `PARTLY_PAID` -> `SETTLED` (`settled_at`), incrementing `version`, and writing `PAYMENT` + `CLAIM` `audit_logs`.
+  - `POST /api/v1/claims/:id/settle` (`ADMIN` only) marks `APPROVED` claims with `amount_payable === 0.00` as `SETTLED` without creating a `payments` row (`CLAIM_SETTLED_ZERO_PAYABLE`).
+  - Enriched `GET /api/v1/claims/:id` with live `payments[]` and `activeViewers[]`; completed `GET /api/v1/claims` filters (`receivedFrom`, `receivedTo` via DST-safe org-timezone UTC bounds, `policyId`, `status`, `approverId`, `typeOfLoss`, `overdueOnly`, `q`), sorting, keyset cursor pagination + bounded numbered pagination (`page <= 100`, `pageSize 1..100`), and React `ClaimPaymentsCard` + `ClaimsListPage` filter/pagination controls.
 - **Measurable Acceptance Criteria**:
   1. 5 concurrent internal payment transactions (`SELECT ... FOR UPDATE`) totaling `> amount_payable` never exceed `amount_payable` (`2 x success`, `3 x PAYMENT_EXCEEDS_PAYABLE`), and concurrent App `POST /api/v1/claims/:id/payments` calls with the same `expectedVersion` enforce `409 VERSION_CONFLICT` (`VERSION_CONFLICT` + `currentClaim`).
   2. When `excess >= settlementAmount`, `amountPayable === 0.00` and `/settle` transitions directly to `SETTLED`.
   3. All Claim List filters, sorts, and pagination modes work accurately and log payment entries in `audit_logs`.
-- **Automated Verification**: Integration tests + 5-way `SELECT ... FOR UPDATE` payment race + App `409` `expectedVersion` race test + Antigravity Browser payment & filter check.
-- **Evidence Log**: _Pending M5.1 execution._
+- **Automated Verification**: Vitest unit (`tests/unit/payments-and-dates.test.ts`) + real Docker/MySQL/Nginx integration (`tests/integration/m5-payments-and-list.test.ts`).
+- **Evidence Log (`2026-12-16`)**:
+  - `docker compose up -d --build` exited `0`; all 8 runtime services `Up (healthy)`.
+  - `docker compose --profile test run --rm --build test-runner` passed **14 test files, 69/69 tests** in `4.87s`, including `tests/unit/payments-and-dates.test.ts` (4 tests) and `tests/integration/m5-payments-and-list.test.ts` (4 tests verifying `422 INVALID_PAYMENT_AMOUNT`, `422 INVALID_PAYMENT_DATE`, `422 PAYMENT_EXCEEDS_PAYABLE`, `422 CANNOT_SETTLE_NONZERO_PAYABLE`, `403` non-Admin, `404` cross-org, `PARTLY_PAID` -> `SETTLED` + dual `audit_logs`, 5-way `SELECT ... FOR UPDATE` race `2 x fulfilled` / `3 x 422 PAYMENT_EXCEEDS_PAYABLE` with exact `800.00` total, App `409 VERSION_CONFLICT` race, `0.00`-payable `/settle` with `0` payment rows, org-timezone `receivedFrom`/`receivedTo`, `policyId`, keyset cursor + bounded numbered `page <= 100` pagination).
+  - User manual walkthrough completed & approved (`2026-12-16`).
 
 #### `M5.2` — Socket.IO Redis Adapter Live Updates, Presence & `409` Optimistic Locking
-- **Status**: `[ ]` Not Started
+- **Status**: `[x]` Approved by User (`2026-12-16`)
 - **Dependencies**: `M5.1`
 - **Scope**:
-  - Socket.IO server attached to both `api-1` and `api-2` with `@socket.io/redis-adapter`, JWT handshake auth, strict role-scoped rooms (`org:{orgId}:staff`, `org:{orgId}:all_adjusters`, `user:{userId}`, authorized `claim:{claimId}`).
-  - Redis socket-keyed presence hash `presence:claim:{claimId}` (45s TTL, 15s client heartbeat, immediate `HDEL` on `claim:leave` and `disconnect` -> emits `claim:presence_updated`).
-  - `expectedVersion` enforcement across all claim mutation endpoints returning `409 VERSION_CONFLICT` with `currentClaim`.
-  - React Socket.IO client hook updating Claim List & Claim Detail live without reload, rendering active viewer badges, and showing a non-destructive conflict banner ("Reload latest changes") on `409`.
+  - Socket.IO server (`socket.io`, `@socket.io/redis-adapter`) attached to `api-1` and `api-2` (`server/src/realtime/{socketServer,events,presence}.ts`), plus `@socket.io/redis-emitter` for `worker` (`claim:extraction_completed`).
+  - JWT handshake auth + active DB user check, strict role-scoped rooms (`org:{orgId}:staff`, `org:{orgId}:all_adjusters`, `user:{userId}`, authorized `claim:{claimId}` enforcing tenant + Adjuster visibility SQL predicate on `claim:join`), strictly DOB-free payloads (`E1`).
+  - Redis socket-keyed presence hash `presence:claim:{claimId}` (`socketId -> JSON({ userId, fullName, role })`, 45s TTL, 15s client heartbeat, immediate `HDEL` on `claim:leave` and `disconnect` -> emits `claim:presence_updated`).
+  - React `SocketProvider`, `useClaimsSocket`, `useClaimPresence`, `ActiveViewersBar`, live TanStack Query invalidation on `ClaimsListPage` & `ClaimDetailPage`, and non-destructive `409 VERSION_CONFLICT` ("Reload Latest Changes") banner using form-hydrated `lastSyncedVersion` across all claim mutations.
 - **Measurable Acceptance Criteria**:
   1. Client A connected to `api-1` receives `claim:updated` within `< 1s` when a mutation is submitted to `api-2`.
   2. Handler connected via WS never receives `policyholderDob` in any event payload; Adjuster cannot join `claim:{id}` for unpermitted claims.
   3. Concurrent `PATCH` with stale `expectedVersion` returns `409` without overwriting newer data.
   4. Closing tab / disconnecting removes viewer from `presence:claim:{claimId}` immediately.
-- **Automated Verification**: Multi-API (`api-1` vs `api-2`) Socket.IO fanout test + `409` conflict race test + two-tab Antigravity Browser live-update/presence/conflict verification.
-- **Evidence Log**: _Pending M5.2 execution._
+- **Automated Verification**: Real multi-API (`api-1` ↔ `api-2`) + Nginx + Redis + Worker integration suite (`tests/integration/m5-realtime-presence-concurrency.test.ts`).
+- **Evidence Log (`2026-12-16`)**:
+  - `api-1` and `api-2` logs confirmed `API + Socket.IO server listening on port 3000`; `http://localhost:8080/socket.io/?EIO=4&transport=polling` returned `200` with `upgrades: ["websocket"]`; `git diff docs/ASSIGNMENT.md samples/` clean.
+  - Verified in `tests/integration/m5-realtime-presence-concurrency.test.ts` (part of **14 files, 69/69 tests** passing in `4.87s` inside Docker `test-runner`): rejected unauthenticated / bad JWT / `hc_live_*` handshakes, verified Nginx `/socket.io/` connection, `api-2` -> `api-1` `< 1s` `claim:created` + `claim:updated` fanout, `worker-1` -> `api-1` `claim:extraction_completed`, zero `policyholderDob` leakage in any Handler WS event, zero cross-org events, Adjuster `claim:join` rejection on `REPORTED`/`ALL_ADMINS`/cross-org without writing Redis presence, 4-socket -> 3-user presence deduplication (`claim:presence_updated` + `GET /claims/:id`), immediate `HDEL` on disconnect (`< 1.5s`), and concurrent `api-1` vs `api-2` `PATCH` `409 VERSION_CONFLICT`.
+  - User manual two-window walkthrough (including `409 VERSION_CONFLICT` preservation + clean Reload Latest Changes / Refresh UX) completed & approved (`2026-12-16`).
 
 ---
 

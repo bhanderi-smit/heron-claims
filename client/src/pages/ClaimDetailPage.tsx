@@ -4,8 +4,11 @@ import { useEffect, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { Link, useParams } from 'react-router';
 import { z } from 'zod';
+import { ActiveViewersBar } from '../components/ActiveViewersBar';
+import { ClaimPaymentsCard } from '../components/ClaimPaymentsCard';
 import { ClaimWorkflowBar } from '../components/ClaimWorkflowBar';
 import { useAuth } from '../context/AuthContext';
+import { useClaimPresence, useClaimsSocket } from '../context/SocketContext';
 import { ApiError, apiFetch, apiFetchBlob } from '../lib/api';
 import {
   CLAIM_STATUS_LABELS,
@@ -82,8 +85,10 @@ export function ClaimDetailPage() {
   const [extractionPendingApply, setExtractionPendingApply] = useState(false);
 
   const currency = organisation?.currency ?? 'GBP';
-  const displayTz = user?.timezone ?? organisation?.timezone ?? 'Europe/London';
+  const orgTimezone = organisation?.timezone ?? 'Europe/London';
+  const displayTz = user?.timezone ?? orgTimezone;
   const canEditRole = user?.role === 'HANDLER' || user?.role === 'ADMIN';
+  const { isConnected: isSocketConnected } = useClaimsSocket();
 
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['claim', id],
@@ -91,11 +96,14 @@ export function ClaimDetailPage() {
     queryFn: () => apiFetch<{ claim: ClaimDetailDto }>(`/api/v1/claims/${id}`),
     refetchInterval: (query) => {
       const status = query.state.data?.claim.extractionStatus;
-      return status === 'PENDING' || status === 'PROCESSING' ? 1500 : false;
+      if (status !== 'PENDING' && status !== 'PROCESSING') return false;
+      // Live Socket.IO delivers claim:extraction_completed instantaneously; keep a gentle fallback poll
+      return isSocketConnected ? 5000 : 1500;
     },
   });
 
   const claim = data?.claim ?? null;
+  const { viewers: activeViewers } = useClaimPresence(claim?.id, claim?.activeViewers);
   const isEditableState =
     claim !== null && (claim.status === 'REPORTED' || claim.status === 'INFORMATION_REQUESTED');
   const canEdit = canEditRole && isEditableState;
@@ -132,6 +140,7 @@ export function ClaimDetailPage() {
     setLastSyncedVersion(c.version);
     setExtractionPendingApply(false);
     setConflictClaim(null);
+    setSaveError(null);
   };
 
   useEffect(() => {
@@ -204,10 +213,13 @@ export function ClaimDetailPage() {
   const patchMutation = useMutation({
     mutationFn: (values: ClaimReviewFormValues) => {
       if (!claim) throw new Error('Claim not loaded');
+      // Always send the version the form was hydrated from so background Socket.IO refetches
+      // never silently bypass optimistic locking and overwrite another user's edits (E9).
+      const baseVersion = lastSyncedVersion ?? claim.version;
       return apiFetch<{ claim: ClaimDetailDto }>(`/api/v1/claims/${claim.id}`, {
         method: 'PATCH',
         body: {
-          expectedVersion: claim.version,
+          expectedVersion: baseVersion,
           policyId: selectedPolicyId,
           policyNumberValue: values.policyNumberValue.trim() || null,
           policyholderNameValue: values.policyholderNameValue.trim() || null,
@@ -229,8 +241,13 @@ export function ClaimDetailPage() {
     onError: (err) => {
       setSaveMessage(null);
       if (err instanceof ApiError && err.status === 409 && err.code === 'VERSION_CONFLICT') {
-        setConflictClaim(err.currentClaim ?? null);
-        setSaveError(err.message);
+        if (err.currentClaim) {
+          setConflictClaim(err.currentClaim);
+          setSaveError(null);
+        } else {
+          setConflictClaim(null);
+          setSaveError(err.message);
+        }
         return;
       }
       setSaveError(err instanceof ApiError ? err.message : 'Failed to save claim changes.');
@@ -340,6 +357,13 @@ export function ClaimDetailPage() {
         </div>
       </div>
 
+      {/* Live Presence Bar */}
+      <ActiveViewersBar
+        viewers={activeViewers}
+        currentUserId={user?.id}
+        isConnected={isSocketConnected}
+      />
+
       {/* Overdue SLA Warning Banner */}
       {claim.isOverdue && (
         <div
@@ -366,7 +390,7 @@ export function ClaimDetailPage() {
         </div>
       )}
 
-      {extractionPendingApply && (
+      {extractionPendingApply && !conflictClaim && (
         <div
           role="status"
           className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-3 text-sm text-indigo-900"
@@ -437,10 +461,39 @@ export function ClaimDetailPage() {
           void queryClient.invalidateQueries({ queryKey: ['claims'] });
         }}
         onVersionConflict={(latestClaim, message) => {
-          setConflictClaim(latestClaim);
-          setSaveError(message);
+          if (latestClaim) {
+            setConflictClaim(latestClaim);
+            setSaveError(null);
+          } else {
+            setConflictClaim(null);
+            setSaveError(message);
+          }
         }}
       />
+
+      {/* Payments Ledger & Zero-Payable Settle Card (APPROVED / PARTLY_PAID / SETTLED) */}
+      {(claim.status === 'APPROVED' ||
+        claim.status === 'PARTLY_PAID' ||
+        claim.status === 'SETTLED') && (
+        <ClaimPaymentsCard
+          claim={claim}
+          user={user}
+          currency={currency}
+          orgTimezone={orgTimezone}
+          displayTz={displayTz}
+          onClaimUpdated={(updatedClaim) => {
+            setConflictClaim(null);
+            setSaveError(null);
+            queryClient.setQueryData(['claim', id], { claim: updatedClaim });
+            hydrateFormFromClaim(updatedClaim);
+            void queryClient.invalidateQueries({ queryKey: ['claims'] });
+          }}
+          onVersionConflict={(latestClaim, message) => {
+            setConflictClaim(latestClaim);
+            setSaveError(message);
+          }}
+        />
+      )}
 
       {/* Main Two-Column Review Workspace */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
@@ -643,7 +696,15 @@ export function ClaimDetailPage() {
               </div>
               <button
                 type="button"
-                onClick={() => void refetch()}
+                onClick={() => {
+                  setSaveError(null);
+                  setSaveMessage(null);
+                  void refetch().then((res) => {
+                    if (res.data?.claim) {
+                      hydrateFormFromClaim(res.data.claim);
+                    }
+                  });
+                }}
                 className="cursor-pointer rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
               >
                 Refresh

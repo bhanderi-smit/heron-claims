@@ -1,14 +1,66 @@
 import { UnrecoverableError, Worker, type Job } from 'bullmq';
 import type { RowDataPacket } from 'mysql2/promise';
 import { writeAuditLog } from '../api/services/audit.js';
+import type { ApproverGroupType, ClaimPriority, ClaimStatus, ExtractionStatus } from '../domain/enums.js';
 import { extractClaimFromPdfBuffer } from '../domain/pdfExtractor.js';
 import { getDbPool } from '../infra/db.js';
 import { PDF_EXTRACTION_QUEUE, type PdfExtractionJobData } from '../infra/queues.js';
 import { getBullMqConnectionOptions } from '../infra/redis.js';
 import { getObjectBuffer } from '../infra/s3.js';
+import { emitClaimEvent } from '../realtime/events.js';
 
-interface ClaimExistsRow extends RowDataPacket {
+interface ClaimSnapshotRow extends RowDataPacket {
   id: string;
+  organisation_id: string;
+  claim_reference: string;
+  status: ClaimStatus;
+  extraction_status: ExtractionStatus;
+  priority: ClaimPriority | null;
+  approver_group_type: ApproverGroupType | null;
+  acknowledged_by_user_id: string | null;
+  total_paid: string;
+  amount_payable: string | null;
+  version: number;
+  updated_at: Date | string;
+}
+
+async function emitExtractionRealtimeEvent(
+  claimId: string,
+  organisationId: string,
+  eventKind: 'EXTRACTION_COMPLETED' | 'EXTRACTION_FAILED',
+): Promise<void> {
+  const pool = getDbPool();
+  const [rows] = await pool.execute<ClaimSnapshotRow[]>(
+    `SELECT
+       id, organisation_id, claim_reference, status, extraction_status, priority,
+       approver_group_type, acknowledged_by_user_id, total_paid, amount_payable,
+       version, updated_at
+     FROM claims
+     WHERE id = ? AND organisation_id = ?
+     LIMIT 1`,
+    [claimId, organisationId],
+  );
+  const row = rows[0];
+  if (!row) return;
+
+  await emitClaimEvent('claim:extraction_completed', {
+    claimId: row.id,
+    organisationId: row.organisation_id,
+    claimReference: row.claim_reference,
+    status: row.status,
+    extractionStatus: row.extraction_status,
+    priority: row.priority,
+    version: Number(row.version),
+    approverGroupType: row.approver_group_type,
+    acknowledgedByUserId: row.acknowledged_by_user_id,
+    totalPaid: String(row.total_paid),
+    amountPayable: row.amount_payable !== null ? String(row.amount_payable) : null,
+    updatedAt:
+      row.updated_at instanceof Date
+        ? row.updated_at.toISOString()
+        : new Date(row.updated_at).toISOString(),
+    eventKind,
+  });
 }
 
 const PERMANENT_PDF_ERROR_NAMES = new Set([
@@ -41,13 +93,15 @@ async function markExtractionFailed(
       after: { extractionStatus: 'FAILED', error: errorMessage },
     },
   });
+
+  await emitExtractionRealtimeEvent(claimId, organisationId, 'EXTRACTION_FAILED');
 }
 
 export async function processPdfExtractionJob(job: Job<PdfExtractionJobData>): Promise<void> {
   const { claimId, organisationId, s3Key } = job.data;
   const pool = getDbPool();
 
-  const [existingRows] = await pool.execute<ClaimExistsRow[]>(
+  const [existingRows] = await pool.execute<RowDataPacket[]>(
     `SELECT id FROM claims WHERE id = ? AND organisation_id = ? LIMIT 1`,
     [claimId, organisationId],
   );
@@ -148,6 +202,8 @@ export async function processPdfExtractionJob(job: Job<PdfExtractionJobData>): P
   } finally {
     conn.release();
   }
+
+  await emitExtractionRealtimeEvent(claimId, organisationId, 'EXTRACTION_COMPLETED');
 }
 
 export function createPdfExtractionWorker(instanceId: string): Worker<PdfExtractionJobData> {

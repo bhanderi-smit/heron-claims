@@ -103,6 +103,46 @@ export interface ClaimCommentDto {
   createdAt: string;
 }
 
+export interface ClaimPaymentDto {
+  id: string;
+  claimId: string;
+  amount: string;
+  paymentDate: string;
+  paymentReference: string;
+  recordedByType: 'USER' | 'API_KEY';
+  recordedByUserId: string | null;
+  recordedByUserName: string | null;
+  recordedByApiKeyId: string | null;
+  createdAt: string;
+}
+
+export interface ClaimActiveViewerDto {
+  userId: string;
+  fullName: string;
+  role: UserRole;
+}
+
+export interface ClaimRealtimeEvent {
+  claimId: string;
+  organisationId: string;
+  claimReference: string;
+  status: ClaimStatus;
+  extractionStatus: ExtractionStatus;
+  priority: ClaimPriority | null;
+  version: number;
+  approverGroupType: ApproverGroupType | null;
+  acknowledgedByUserId: string | null;
+  totalPaid: string;
+  amountPayable: string | null;
+  updatedAt: string;
+  eventKind: string;
+}
+
+export interface ClaimPresenceUpdatedEvent {
+  claimId: string;
+  viewers: ClaimActiveViewerDto[];
+}
+
 export interface UserDto {
   id: string;
   organisationId: string;
@@ -241,15 +281,25 @@ export interface ClaimDetailDto extends ClaimSummaryDto {
   history: ClaimAuditEntryDto[];
   approvals: ClaimApprovalDto[];
   assignedApprovers: ClaimAssignedApproverDto[];
-  payments: unknown[];
+  payments: ClaimPaymentDto[];
   comments: ClaimCommentDto[];
-  activeViewers: unknown[];
+  activeViewers: ClaimActiveViewerDto[];
+}
+
+export interface PagePaginationMeta {
+  mode: 'page';
+  page: number;
+  pageSize: number;
+  maxPage: number;
+  hasPrevious: boolean;
+  hasNext: boolean;
 }
 
 export interface PaginatedClaimsResponse {
   data: ClaimSummaryDto[];
   nextCursor: string | null;
   hasMore: boolean;
+  pagination?: PagePaginationMeta;
 }
 
 export interface ApiErrorBody {

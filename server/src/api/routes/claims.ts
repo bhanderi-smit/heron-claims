@@ -15,10 +15,12 @@ import {
   type ClaimCommentRow,
   type ClaimDetailDto,
   type ClaimJoinedRow,
+  type ClaimPaymentRow,
+  type ClaimSummaryDto,
 } from '../../domain/claimDto.js';
 import { generateClaimReference } from '../../domain/claimReference.js';
 import { buildClaimVisibilityWhere, type ClaimVisibilityActor } from '../../domain/claimVisibility.js';
-import { calculateAcknowledgementDeadline } from '../../domain/deadlines.js';
+import { calculateAcknowledgementDeadline, getLocalDayBoundsUtc } from '../../domain/deadlines.js';
 import type { CoverType, DecisionType, UserRole } from '../../domain/enums.js';
 import { calculateAmountPayable, fromMinorUnits, toMinorUnits } from '../../domain/money.js';
 import {
@@ -28,9 +30,11 @@ import {
   listClaimsQuerySchema,
   patchClaimSchema,
   reassignApproversSchema,
+  recordPaymentSchema,
   requestInfoSchema,
   respondInfoSchema,
   setSettlementSchema,
+  settleClaimSchema,
 } from '../../domain/schemas.js';
 import { generateUuidV7 } from '../../domain/uuid.js';
 import { getDbPool } from '../../infra/db.js';
@@ -46,15 +50,23 @@ import {
   putObjectBuffer,
   sanitizePdfFilename,
 } from '../../infra/s3.js';
+import {
+  emitClaimEvent,
+  type ClaimEventKind,
+  type ClaimEventPayload,
+} from '../../realtime/events.js';
+import { getActiveViewers } from '../../realtime/presence.js';
 import { badRequest, conflict, forbidden, notFound, unprocessableEntity } from '../errors.js';
 import { requireAuth, requireRoles } from '../middleware/auth.js';
 import { uploadClaimPdfSingle, validateUploadedPdf } from '../middleware/upload.js';
 import { writeAuditLog } from '../services/audit.js';
+import { recordClaimPayment } from '../services/payments.js';
 
 type ClaimQueryRow = ClaimJoinedRow & RowDataPacket;
 type ClaimAuditQueryRow = ClaimAuditRow & RowDataPacket;
 type ClaimApprovalQueryRow = ClaimApprovalRow & RowDataPacket;
 type ClaimAssignedApproverQueryRow = ClaimAssignedApproverRow & RowDataPacket;
+type ClaimPaymentQueryRow = ClaimPaymentRow & RowDataPacket;
 type ClaimCommentQueryRow = ClaimCommentRow & RowDataPacket;
 type ApprovalRuleQueryRow = ApprovalRuleRow & RowDataPacket;
 
@@ -139,6 +151,27 @@ async function enqueueEmailSafely(data: EmailNotificationJobData): Promise<void>
   } catch (err) {
     console.error(`[email-notification] Failed to enqueue ${data.type} for claim ${data.claimId}:`, err);
   }
+}
+
+function toRealtimeClaimPayload(
+  dto: ClaimSummaryDto,
+  eventKind: ClaimEventKind,
+): ClaimEventPayload {
+  return {
+    claimId: dto.id,
+    organisationId: dto.organisationId,
+    claimReference: dto.claimReference,
+    status: dto.status,
+    extractionStatus: dto.extractionStatus,
+    priority: dto.priority,
+    version: dto.version,
+    approverGroupType: dto.approverGroupType,
+    acknowledgedByUserId: dto.acknowledgedByUserId,
+    totalPaid: dto.totalPaid,
+    amountPayable: dto.amountPayable,
+    updatedAt: dto.updatedAt,
+    eventKind,
+  };
 }
 
 function escapeLike(input: string): string {
@@ -253,11 +286,28 @@ async function fetchClaimDetailForActor(
     [actor.organisationId, claimRow.id],
   );
 
+  const [paymentRows] = await executor.execute<ClaimPaymentQueryRow[]>(
+    `SELECT
+       pay.id, pay.claim_id, pay.amount, pay.payment_date, pay.payment_reference,
+       pay.recorded_by_type, pay.recorded_by_user_id,
+       u.full_name AS recorded_by_user_name,
+       pay.recorded_by_api_key_id, pay.created_at
+     FROM payments pay
+     LEFT JOIN users u ON u.id = pay.recorded_by_user_id
+     WHERE pay.organisation_id = ? AND pay.claim_id = ?
+     ORDER BY pay.created_at ASC, pay.id ASC`,
+    [actor.organisationId, claimRow.id],
+  );
+
+  const activeViewers = await getActiveViewers(claimRow.id);
+
   return toClaimDetailDto(claimRow, actor.role, {
     historyRows,
     approvalRows,
     assignedApproverRows,
+    paymentRows,
     commentRows,
+    activeViewers,
   });
 }
 
@@ -578,8 +628,11 @@ export function createClaimsRouter(): Router {
         [claimId, auth.organisationId],
       );
 
+      const claimDto = toClaimSummaryDto(rows[0]!, auth.role);
+      await emitClaimEvent('claim:created', toRealtimeClaimPayload(claimDto, 'CREATED'));
+
       res.status(201).json({
-        claim: toClaimSummaryDto(rows[0]!, auth.role),
+        claim: claimDto,
       });
     },
   );
@@ -614,7 +667,24 @@ export function createClaimsRouter(): Router {
         !Boolean(targetUser.is_active) ||
         (targetUser.role !== 'ADJUSTER' && targetUser.role !== 'ADMIN')
       ) {
-        res.status(200).json({ data: [], nextCursor: null, hasMore: false });
+        const effectiveSize = query.pageSize ?? query.limit;
+        res.status(200).json({
+          data: [],
+          nextCursor: null,
+          hasMore: false,
+          ...(query.page !== undefined
+            ? {
+                pagination: {
+                  mode: 'page' as const,
+                  page: query.page,
+                  pageSize: effectiveSize,
+                  maxPage: 100,
+                  hasPrevious: query.page > 1,
+                  hasNext: false,
+                },
+              }
+            : {}),
+        });
         return;
       }
 
@@ -650,6 +720,24 @@ export function createClaimsRouter(): Router {
     if (query.extractionStatus !== undefined) {
       conditions.push('c.extraction_status = ?');
       params.push(query.extractionStatus);
+    }
+
+    if (query.receivedFrom !== undefined || query.receivedTo !== undefined) {
+      const [orgRows] = await pool.execute<OrgTimezoneRow[]>(
+        `SELECT timezone FROM organisations WHERE id = ? LIMIT 1`,
+        [auth.organisationId],
+      );
+      const orgTimezone = orgRows[0]?.timezone ?? 'Europe/London';
+      if (query.receivedFrom !== undefined) {
+        const { startUtc } = getLocalDayBoundsUtc(query.receivedFrom, orgTimezone);
+        conditions.push('c.received_at >= ?');
+        params.push(startUtc);
+      }
+      if (query.receivedTo !== undefined) {
+        const { endUtc } = getLocalDayBoundsUtc(query.receivedTo, orgTimezone);
+        conditions.push('c.received_at <= ?');
+        params.push(endUtc);
+      }
     }
 
     if (query.overdueOnly === true) {
@@ -706,18 +794,22 @@ export function createClaimsRouter(): Router {
       }
     }
 
-    const fetchLimit = query.limit + 1;
+    const effectiveLimit = query.pageSize ?? query.limit;
+    const isNumberedPage = query.page !== undefined;
+    const offset = isNumberedPage ? (query.page! - 1) * effectiveLimit : 0;
+    const fetchLimit = effectiveLimit + 1;
+
     const [rows] = await pool.execute<ClaimQueryRow[]>(
       `SELECT ${CLAIM_SELECT_COLUMNS}
        ${CLAIM_BASE_JOINS}
        WHERE ${conditions.join(' AND ')}
        ORDER BY ${orderBySql}
-       LIMIT ${fetchLimit}`,
+       LIMIT ${fetchLimit}${isNumberedPage ? ` OFFSET ${offset}` : ''}`,
       params,
     );
 
-    const hasMore = rows.length > query.limit;
-    const pageRows = hasMore ? rows.slice(0, query.limit) : rows;
+    const hasMore = rows.length > effectiveLimit;
+    const pageRows = hasMore ? rows.slice(0, effectiveLimit) : rows;
     const lastRow = pageRows[pageRows.length - 1];
 
     let nextCursor: string | null = null;
@@ -749,6 +841,18 @@ export function createClaimsRouter(): Router {
       data: pageRows.map((row) => toClaimSummaryDto(row, auth.role, now)),
       nextCursor,
       hasMore,
+      ...(isNumberedPage
+        ? {
+            pagination: {
+              mode: 'page' as const,
+              page: query.page!,
+              pageSize: effectiveLimit,
+              maxPage: 100,
+              hasPrevious: query.page! > 1,
+              hasNext: hasMore && query.page! < 100,
+            },
+          }
+        : {}),
     });
   });
 
@@ -973,6 +1077,12 @@ export function createClaimsRouter(): Router {
       const updatedDetail = await fetchClaimDetailForActor(conn, current.id, auth);
       await conn.commit();
 
+      if (setClauses.length > 0 && updatedDetail) {
+        await emitClaimEvent('claim:updated', toRealtimeClaimPayload(updatedDetail, 'UPDATED'), {
+          assessmentCycle: updatedDetail.assessmentCycle,
+        });
+      }
+
       res.status(200).json({ claim: updatedDetail });
     } catch (err) {
       await conn.rollback();
@@ -1193,6 +1303,17 @@ export function createClaimsRouter(): Router {
           });
         }
 
+        if (updatedDetail) {
+          await emitClaimEvent(
+            'claim:updated',
+            toRealtimeClaimPayload(
+              updatedDetail,
+              evaluation.outcomeType === 'AUTO_DENY' ? 'DENIED' : 'ACKNOWLEDGED',
+            ),
+            { assessmentCycle: updatedDetail.assessmentCycle },
+          );
+        }
+
         res.status(200).json({ claim: updatedDetail });
       } catch (err) {
         await conn.rollback();
@@ -1297,6 +1418,14 @@ export function createClaimsRouter(): Router {
 
         const updatedDetail = await fetchClaimDetailForActor(conn, current.id, auth);
         await conn.commit();
+
+        if (updatedDetail) {
+          await emitClaimEvent(
+            'claim:updated',
+            toRealtimeClaimPayload(updatedDetail, 'SETTLEMENT_UPDATED'),
+            { assessmentCycle: updatedDetail.assessmentCycle },
+          );
+        }
 
         res.status(200).json({ claim: updatedDetail, invalidatedApprovalsCount });
       } catch (err) {
@@ -1535,6 +1664,17 @@ export function createClaimsRouter(): Router {
         const updatedDetail = await fetchClaimDetailForActor(conn, current.id, auth);
         await conn.commit();
 
+        if (updatedDetail) {
+          await emitClaimEvent(
+            'claim:updated',
+            toRealtimeClaimPayload(
+              updatedDetail,
+              updatedDetail.status === 'APPROVED' ? 'APPROVED' : 'APPROVAL_RECORDED',
+            ),
+            { assessmentCycle: updatedDetail.assessmentCycle },
+          );
+        }
+
         res.status(200).json({ claim: updatedDetail });
       } catch (err) {
         await conn.rollback();
@@ -1626,6 +1766,12 @@ export function createClaimsRouter(): Router {
           reasonOrComment: input.reason,
           actorUserName: auth.fullName,
         });
+
+        if (updatedDetail) {
+          await emitClaimEvent('claim:updated', toRealtimeClaimPayload(updatedDetail, 'DENIED'), {
+            assessmentCycle: updatedDetail.assessmentCycle,
+          });
+        }
 
         res.status(200).json({ claim: updatedDetail });
       } catch (err) {
@@ -1732,6 +1878,14 @@ export function createClaimsRouter(): Router {
           reasonOrComment: input.comment,
           actorUserName: auth.fullName,
         });
+
+        if (updatedDetail) {
+          await emitClaimEvent(
+            'claim:updated',
+            toRealtimeClaimPayload(updatedDetail, 'INFO_REQUESTED'),
+            { assessmentCycle: updatedDetail.assessmentCycle },
+          );
+        }
 
         res.status(200).json({ claim: updatedDetail });
       } catch (err) {
@@ -1982,6 +2136,17 @@ export function createClaimsRouter(): Router {
           });
         }
 
+        if (updatedDetail) {
+          await emitClaimEvent(
+            'claim:updated',
+            toRealtimeClaimPayload(
+              updatedDetail,
+              evaluation.outcomeType === 'AUTO_DENY' ? 'DENIED' : 'INFO_RESPONDED',
+            ),
+            { assessmentCycle: updatedDetail.assessmentCycle },
+          );
+        }
+
         res.status(200).json({ claim: updatedDetail });
       } catch (err) {
         await conn.rollback();
@@ -2156,6 +2321,140 @@ export function createClaimsRouter(): Router {
             assessmentCycle: cycle,
             reason: 'REASSIGNED',
             targetUserIds,
+          });
+        }
+
+        if (updatedDetail) {
+          await emitClaimEvent(
+            'claim:updated',
+            toRealtimeClaimPayload(updatedDetail, 'REASSIGNED'),
+            {
+              assessmentCycle: updatedDetail.assessmentCycle,
+              extraTargetUserIds: [...previousAssignedIds, ...input.approverUserIds],
+            },
+          );
+        }
+
+        res.status(200).json({ claim: updatedDetail });
+      } catch (err) {
+        await conn.rollback();
+        throw err;
+      } finally {
+        conn.release();
+      }
+    },
+  );
+
+  // ===========================================================================
+  // M5.1 — Payments Ledger (SELECT ... FOR UPDATE) & Zero-Payable Settle
+  // ===========================================================================
+
+  // POST /api/v1/claims/:id/payments (ADMIN only in App API; expectedVersion 409 + FOR UPDATE)
+  router.post(
+    '/:id/payments',
+    requireRoles('ADMIN'),
+    async (req: Request, res: Response) => {
+      const auth = req.auth!;
+      const claimId = String(req.params.id ?? '');
+      const input = recordPaymentSchema.parse(req.body);
+      const pool = getDbPool();
+
+      const result = await recordClaimPayment({
+        organisationId: auth.organisationId,
+        claimId,
+        amount: input.amount,
+        paymentReference: input.paymentReference,
+        paymentDate: input.paymentDate,
+        expectedVersion: input.expectedVersion,
+        actorType: 'USER',
+        actorUserId: auth.userId,
+        actorUserName: auth.fullName,
+        loadLatestClaimOnConflict: () => fetchClaimDetailForActor(pool, claimId, auth),
+      });
+
+      const updatedDetail = await fetchClaimDetailForActor(pool, claimId, auth);
+      res.status(201).json({
+        payment: result.payment,
+        claim: updatedDetail,
+      });
+    },
+  );
+
+  // POST /api/v1/claims/:id/settle (ADMIN only; APPROVED with amountPayable === 0.00 -> SETTLED)
+  router.post(
+    '/:id/settle',
+    requireRoles('ADMIN'),
+    async (req: Request, res: Response) => {
+      const auth = req.auth!;
+      const claimId = String(req.params.id ?? '');
+      const input = settleClaimSchema.parse(req.body);
+      const pool = getDbPool();
+      const conn = await pool.getConnection();
+
+      try {
+        await conn.beginTransaction();
+
+        const current = await lockClaimForWorkflow(conn, pool, claimId, auth, input.expectedVersion);
+
+        if (current.status !== 'APPROVED') {
+          throw unprocessableEntity(
+            'INVALID_STATUS_TRANSITION',
+            `Zero-payable settle is only permitted for APPROVED claims (current: ${current.status})`,
+          );
+        }
+
+        const payableMinor =
+          current.amount_payable !== null ? toMinorUnits(current.amount_payable) : null;
+        if (payableMinor === null || payableMinor !== 0) {
+          throw unprocessableEntity(
+            'CANNOT_SETTLE_NONZERO_PAYABLE',
+            'Direct settle is only permitted when amount payable is 0.00; record a payment instead',
+          );
+        }
+
+        const now = new Date();
+        const [updateRes] = await conn.execute(
+          `UPDATE claims
+           SET status = 'SETTLED',
+               settled_at = ?,
+               version = version + 1,
+               updated_at = ?
+           WHERE id = ? AND organisation_id = ? AND version = ?`,
+          [now, now, current.id, auth.organisationId, input.expectedVersion],
+        );
+
+        if (((updateRes as { affectedRows?: number }).affectedRows ?? 0) === 0) {
+          await conn.rollback();
+          const latest = await fetchClaimDetailForActor(pool, claimId, auth);
+          throw conflict('VERSION_CONFLICT', 'Claim was modified by another user.', {
+            currentClaim: latest,
+          });
+        }
+
+        await writeAuditLog(conn, {
+          organisationId: auth.organisationId,
+          entityType: 'CLAIM',
+          entityId: current.id,
+          action: 'CLAIM_SETTLED_ZERO_PAYABLE',
+          actorType: 'USER',
+          actorUserId: auth.userId,
+          changes: {
+            before: { status: current.status, settledAt: null },
+            after: {
+              status: 'SETTLED',
+              settledAt: now.toISOString(),
+              amountPayable: '0.00',
+              totalPaid: String(current.total_paid),
+            },
+          },
+        });
+
+        const updatedDetail = await fetchClaimDetailForActor(conn, current.id, auth);
+        await conn.commit();
+
+        if (updatedDetail) {
+          await emitClaimEvent('claim:updated', toRealtimeClaimPayload(updatedDetail, 'SETTLED'), {
+            assessmentCycle: updatedDetail.assessmentCycle,
           });
         }
 

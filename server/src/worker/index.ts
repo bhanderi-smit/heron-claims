@@ -6,6 +6,7 @@ import { closeMailer } from '../infra/mailer.js';
 import { closeQueues, registerOverdueScanRepeatableJob } from '../infra/queues.js';
 import { closeRedisClient, getRedisClient } from '../infra/redis.js';
 import { closeS3Client, getS3Client } from '../infra/s3.js';
+import { closeRealtimeEmitter } from '../realtime/events.js';
 import { createEmailNotificationWorker } from './emailNotificationWorker.js';
 import { createOverdueDeadlineWorker } from './overdueDeadlineWorker.js';
 import { createPdfExtractionWorker } from './pdfExtractionWorker.js';
@@ -87,6 +88,7 @@ async function shutdown(signal: string): Promise<void> {
     overdueDeadlineWorker.close(),
     closeQueues(),
     closeMailer(),
+    closeRealtimeEmitter(),
     closeDbPool(),
     closeRedisClient(),
   ]);

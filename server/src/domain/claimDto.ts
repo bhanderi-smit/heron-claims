@@ -189,6 +189,38 @@ export interface ClaimCommentDto {
   createdAt: string;
 }
 
+export interface ClaimPaymentRow {
+  id: string;
+  claim_id: string;
+  amount: string;
+  payment_date: Date | string;
+  payment_reference: string;
+  recorded_by_type: 'USER' | 'API_KEY';
+  recorded_by_user_id: string | null;
+  recorded_by_user_name: string | null;
+  recorded_by_api_key_id: string | null;
+  created_at: Date | string;
+}
+
+export interface ClaimPaymentDto {
+  id: string;
+  claimId: string;
+  amount: string;
+  paymentDate: string;
+  paymentReference: string;
+  recordedByType: 'USER' | 'API_KEY';
+  recordedByUserId: string | null;
+  recordedByUserName: string | null;
+  recordedByApiKeyId: string | null;
+  createdAt: string;
+}
+
+export interface ClaimActiveViewerDto {
+  userId: string;
+  fullName: string;
+  role: UserRole;
+}
+
 export interface ClaimSummaryDto {
   id: string;
   organisationId: string;
@@ -241,9 +273,9 @@ export interface ClaimDetailDto extends ClaimSummaryDto {
   history: ClaimAuditEntryDto[];
   approvals: ClaimApprovalDto[];
   assignedApprovers: ClaimAssignedApproverDto[];
-  payments: unknown[];
+  payments: ClaimPaymentDto[];
   comments: ClaimCommentDto[];
-  activeViewers: unknown[];
+  activeViewers: ClaimActiveViewerDto[];
 }
 
 function toIsoString(val: Date | string): string {
@@ -440,11 +472,28 @@ export function toClaimCommentDto(row: ClaimCommentRow): ClaimCommentDto {
   };
 }
 
+export function toClaimPaymentDto(row: ClaimPaymentRow): ClaimPaymentDto {
+  return {
+    id: row.id,
+    claimId: row.claim_id,
+    amount: String(row.amount),
+    paymentDate: toNullableDateOnly(row.payment_date) ?? '',
+    paymentReference: row.payment_reference,
+    recordedByType: row.recorded_by_type,
+    recordedByUserId: row.recorded_by_user_id,
+    recordedByUserName: row.recorded_by_user_name ?? null,
+    recordedByApiKeyId: row.recorded_by_api_key_id,
+    createdAt: toIsoString(row.created_at),
+  };
+}
+
 export interface ClaimDetailCollections {
   historyRows: ClaimAuditRow[];
   approvalRows?: ClaimApprovalRow[];
   assignedApproverRows?: ClaimAssignedApproverRow[];
+  paymentRows?: ClaimPaymentRow[];
   commentRows?: ClaimCommentRow[];
+  activeViewers?: ClaimActiveViewerDto[];
 }
 
 export function toClaimDetailDto(
@@ -460,8 +509,8 @@ export function toClaimDetailDto(
     history: collections.historyRows.map(toClaimAuditEntryDto),
     approvals: (collections.approvalRows ?? []).map((r) => toClaimApprovalDto(r, currentCycle)),
     assignedApprovers: (collections.assignedApproverRows ?? []).map(toClaimAssignedApproverDto),
-    payments: [],
+    payments: (collections.paymentRows ?? []).map(toClaimPaymentDto),
     comments: (collections.commentRows ?? []).map(toClaimCommentDto),
-    activeViewers: [],
+    activeViewers: collections.activeViewers ?? [],
   };
 }

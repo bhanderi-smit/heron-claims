@@ -57,6 +57,36 @@ export function getLocalDateParts(date: Date, timeZone: string): LocalDateParts 
 }
 
 /**
+ * Formats the local calendar date (YYYY-MM-DD) for `now` in `timeZone`.
+ */
+export function getLocalTodayIso(timeZone: string, now: Date = new Date()): string {
+  const { year, month, day } = getLocalDateParts(now, timeZone);
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+/**
+ * Computes exact UTC start (00:00:00.000 local) and end (23:59:59.999 local)
+ * timestamps for a YYYY-MM-DD calendar date in `timeZone` (DST-safe, no MySQL CONVERT_TZ).
+ */
+export function getLocalDayBoundsUtc(
+  dateStr: string,
+  timeZone: string,
+): { startUtc: Date; endUtc: Date } {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
+  if (!match) {
+    throw new RangeError(`Expected YYYY-MM-DD date string, received: "${dateStr}"`);
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+
+  return {
+    startUtc: localWallClockToUtc(year, month, day, 0, 0, 0, 0, timeZone),
+    endUtc: localWallClockToUtc(year, month, day, 23, 59, 59, 999, timeZone),
+  };
+}
+
+/**
  * Converts a local wall-clock timestamp in an IANA timezone to the exact UTC Date,
  * converging across DST spring-forward and fall-back transitions without external date libs.
  */

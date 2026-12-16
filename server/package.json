@@ -17,6 +17,8 @@
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.700.0",
+    "@socket.io/redis-adapter": "^8.3.0",
+    "@socket.io/redis-emitter": "^5.1.0",
     "bcryptjs": "^3.0.2",
     "bullmq": "^5.34.0",
     "cors": "^2.8.5",
@@ -29,6 +31,7 @@
     "mysql2": "^3.11.0",
     "nodemailer": "^10.6.7",
     "pdfjs-dist": "^5.2.133",
+    "socket.io": "^4.8.4",
     "zod": "^3.24.0"
   },
   "devDependencies": {
@@ -40,6 +43,7 @@
     "@types/node": "^22.10.0",
     "@types/nodemailer": "^8.0.2",
     "@types/supertest": "^6.0.3",
+    "socket.io-client": "^4.8.4",
     "supertest": "^7.1.0",
     "typescript": "^5.8.0",
     "vitest": "^3.0.0"
