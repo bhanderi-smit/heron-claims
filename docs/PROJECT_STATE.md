@@ -1,13 +1,13 @@
 # Project State — Heron Claims
 
-**Current Milestone**: `M1 (M1.1 + M1.2) — Approved by User (Ready for M2.1)`  
+**Current Milestone**: `M2 (M2.1 + M2.2) — Approved by User (Ready for M3.1)`  
 **Last Updated**: `2026-12-16`  
 **Repository Path**: `d:\Projects\heron-claims`  
-**Git Branch / Baseline Commit**: `main` @ `be80ab1b2c15dcdaa4d083508afedf7b61adea6f` (`chore: initialize Heron Claims project`) + M0 docs + M1.1 & M1.2 implementation (uncommitted working tree)
+**Git Branch / Baseline Commit**: `main` (M0 + M1.1 + M1.2 + M2.1 + M2.2 committed)
 
 ---
 
-## 1. Verified Repository Inventory (M0 + M1.1 + M1.2)
+## 1. Verified Repository Inventory (M0 + M1.1 + M1.2 + M2.1 + M2.2)
 
 All authoritative inputs remain completely untouched (`git diff docs/ASSIGNMENT.md samples/` clean):
 
@@ -20,6 +20,7 @@ All authoritative inputs remain completely untouched (`git diff docs/ASSIGNMENT.
 | M0 Documentation & Skills | Created & Approved (`2026-12-16`) | `AGENTS.md`, `docs/PROJECT_STATE.md`, `docs/PROJECT_PROGRESS.md`, `docs/REQUIREMENTS_TRACEABILITY.md`, `docs/ARCHITECTURE.md`, `docs/DECISIONS.md`, `docs/TEST_STRATEGY.md`, `docs/QA_RUNBOOK.md`, `docs/AGENT_EXECUTION_GUIDE.md`, and 4 skills under `.agents/skills/`. |
 | M1.1 Compose, Nginx & Two-Project Skeleton | Implemented & Verified (`2026-12-16`) | `compose.yaml`, `.env.example`, `.gitignore`, `.dockerignore`, `infra/nginx/{Dockerfile,nginx.conf}`, `infra/seaweedfs/s3.json`, `server/` (`node:26-alpine`, Express 5, `/health/live`, `/health/ready`, `worker` `:3001`, `s3-init`, `migrate`, `test-runner`), `client/` (React 19.2.7+, Vite 8.4.4, Tailwind CSS v4 + `@tailwindcss/vite`, `react-router` v8.5.4 `createBrowserRouter`/`RouterProvider`, TanStack Query, runtime `/config.json`). |
 | M1.2 15-Table Schema & `server/src/domain/` | Implemented & Verified (`2026-12-16`) | `server/src/db/migrations/20261216000001_initial_schema.ts` (all 15 InnoDB `utf8mb4_unicode_ci` tables, `CHAR(36) ascii_general_ci` PKs/FKs, `claim_approvals.active_flag` virtual column + unique active index, all 13 `claims` 200k composite indexes), `server/src/domain/{uuid,money,enums,schemas,index}.ts`, and Vitest unit + real MySQL/Nginx integration tests (`14/14` passing in Docker `test-runner`). |
+| M2.1 + M2.2 Auth, Tenant Middleware, Org Settings, Users, Policies & DOB Privacy | Approved by User (`2026-12-16`) | `server/src/domain/{schemas,policyDto,cursor}.ts`, `server/src/api/{errors,app}.ts`, `server/src/api/auth/{password,jwt}.ts`, `server/src/api/middleware/auth.ts`, `server/src/api/services/audit.ts`, `server/src/api/routes/{auth,organisation,users,policies}.ts`, `server/src/cli/seed.ts` (idempotent 2 orgs / 6 users / 4 policies), `client/src/{types/api,lib/api,lib/timezones,context/AuthContext,components/AppShell,components/RouteGuards,pages/LoginPage,pages/OrgSettingsPage,pages/UsersPage,pages/PoliciesPage}.tsx`, and Vitest + Supertest + real MySQL/Nginx suite (`5` files, `27/27` tests passing in Docker `test-runner`). |
 
 ---
 
@@ -75,7 +76,7 @@ Strictly excluded from Milestones `M1`–`M7` until all 16 mandatory requirement
 
 ## 5. Exact Next Allowed Action
 
-**`M1.1 + M1.2` is approved by the user (`2026-12-16`).**
-- Confirmed schema migration batch: `20261216000001_initial_schema.js` (15 tables, `claim_approvals.active_flag` virtual column, 13 `claims` indexes).
-- Confirmed runtime stack: `node:26-alpine`, Express 5, React 19.2.7+, Vite 8.4.4, Tailwind CSS v4 (`tailwindcss` + `@tailwindcss/vite`), `react-router` v8.5.4 (`createBrowserRouter` + `RouterProvider` in `client/src/router.tsx`), `mysql:8.4`, `redis:8-alpine`, `chrislusf/seaweedfs:4.58`, `axllent/mailpit:v1.35.1`, `nginx:stable-alpine`.
-- Next allowed action: open a fresh **`Normal`** chat and execute **Steps 1–3 only** for **`M2.1`** (or Pair B **`M2.1 + M2.2`** — Auth, Tenant Middleware, Org Settings, Users CRUD, Policies CRUD & Handler Write-Only DOB Redaction), stopping at **Step 4** for explicit plan & dependency approval.
+**`M2.1 + M2.2` is approved by the user (`2026-12-16`).**
+- Verified Docker stack: all 8 runtime services `Up (healthy)`; `server/` & `client/` compiled cleanly inside `node:26-alpine`; idempotent `seed.js` created 2 orgs, 6 users, 4 policies (re-run created `0`).
+- Verified automated tests: `docker compose --profile test run --rm --build test-runner` passed **5 test files, 27/27 tests** in `1.84s` (real MySQL 8.4 + Supertest + Nginx `api-1`/`api-2` JWT verification, cross-org `404`, Handler write-only DOB redaction + partial-`PATCH` preservation, and `audit_logs` checks).
+- Next allowed action: open a fresh **`Normal`** chat and execute **Steps 1–3 only** for **`M3.1 + M3.2`** (Multipart PDF Upload `<=10MB` to SeaweedFS S3 & Local `pdfjs-dist` Extraction Worker + Confidence Scoring + Claim Review/Policy Link UI), stopping at **Step 4** for explicit plan & dependency approval.

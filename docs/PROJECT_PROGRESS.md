@@ -1,6 +1,6 @@
 # Heron Claims — Project Progress & Milestone Roadmap (M0–M7)
 
-> **Current Phase**: `M1 (M1.1 + M1.2) — Approved by User; Ready for M2.1`
+> **Current Phase**: `M2 (M2.1 + M2.2) — Approved by User; Ready for M3.1`
 > **Authoritative Inputs**: `docs/ASSIGNMENT.md`, `samples/`, `docs/ARCHITECTURE.md`, `docs/DECISIONS.md`, `docs/REQUIREMENTS_TRACEABILITY.md`
 > **Rule**: M0 is approved (`2026-12-16`). Every post-M0 feature (`M1.1`–`M7.3`, or approved milestone pair) MUST still stop at Step 4 for Implementation Plan & Dependency Approval before coding.
 
@@ -91,38 +91,45 @@ This roadmap is derived directly from `docs/ASSIGNMENT.md` (16 mandatory require
 ### M2: Auth, Multi-Tenancy, Org Settings, Users & Policies (DOB Privacy)
 
 #### `M2.1` — JWT Auth, Tenant Middleware, Org Settings & Users CRUD
-- **Status**: `[ ]` Not Started
+- **Status**: `[x]` Approved by User (`2026-12-16`)
 - **Dependencies**: `M1.2`
 - **Scope**:
-  - `POST /api/v1/auth/login` (`bcrypt` cost 10, `HS256` 8h JWT), `GET /api/v1/auth/me`.
-  - Auth & tenant middleware deriving `organisationId` exclusively from JWT (`401`/`403`), rejecting/ignoring client-supplied `organisationId`, returning `404` on cross-tenant `:id` lookups.
-  - `GET/PATCH /api/v1/organisation` (`timezone`, `currency`, `acknowledgementBusinessDays` `1..60`, `ADMIN` only for `PATCH`, writes `audit_logs`).
-  - `GET/POST/PATCH /api/v1/users` (`ADMIN` only, user `timezone`, `role`, `isActive`).
-  - React Login page, authenticated shell/navigation, Admin Org Settings & Users management views.
+  - `POST /api/v1/auth/login` (`bcryptjs` cost 10, `HS256` 8h JWT), `GET /api/v1/auth/me`.
+  - Auth & tenant middleware deriving `organisationId` exclusively from verified JWT + active user check (`401`/`403`), rejecting Public API keys (`hc_live_*`) on `/api/v1/*`, ignoring client-supplied `organisationId`, returning `404` on cross-tenant `:id` lookups.
+  - `GET/PATCH /api/v1/organisation` (`name`, `timezone`, `currency`, `acknowledgementBusinessDays` `1..60`, `ADMIN` only for `PATCH`, writes `audit_logs` `ORGANISATION_UPDATED`).
+  - `GET/POST/PATCH /api/v1/users` (`ADMIN` only, user `timezone`, `role`, `isActive`, self-deactivation & last-active-admin guards).
+  - Idempotent demo seed foundation (`server/src/cli/seed.ts`): 2 orgs (`Heron Home UK`, `Merlin Property Insurance`), 6 users (`ADMIN`/`HANDLER`/`ADJUSTER` per org), 4 policies.
+  - React Login page, `AuthContext`, `RequireAuth`/`RequireRole` guards, `AppShell`, Admin Org Settings & Users management views.
 - **Measurable Acceptance Criteria**:
-  1. Valid login returns JWT + user (`timezone`, `role`, `organisationId`); invalid credentials return `401`.
+  1. Valid login returns JWT + user (`timezone`, `role`, `organisationId`); invalid credentials & inactive users return `401`.
   2. Non-Admin calling `PATCH /organisation` or `/users` receives `403`.
   3. Updating `acknowledgementBusinessDays` to `0` or `61` returns `400`; valid update (`1..60`) persists and logs `audit_logs` (`ORGANISATION`).
   4. Browser E2E: Login as Admin, update Org timezone/currency/SLA days, create a Handler user, and log in as the new Handler.
-- **Automated Verification**: Vitest + Supertest integration suite against real MySQL + Antigravity Browser check.
-- **Evidence Log**: _Pending M2.1 execution._
+- **Automated Verification**: Vitest + Supertest integration suite against real MySQL + Nginx `api-1`/`api-2` + Antigravity Browser check.
+- **Evidence Log (`2026-12-16`)**:
+  - `docker compose up -d --build` exited `0`; all 8 runtime containers `Up (healthy)`.
+  - `docker compose exec -T api-1 node dist/cli/seed.js` succeeded idempotently (`Created 2 orgs, 6 users, 4 policies`, second run `Created 0 orgs, 0 users, 0 policies`).
+  - `docker compose --profile test run --rm --build test-runner` passed **5 test files, 27/27 tests** in `1.84s`: `money.test.ts` (6), `uuid.test.ts` (4), `schema-and-health.test.ts` (4), `auth-and-policy-dto.test.ts` (6), `m2-auth-org-users-policies.test.ts` (7 — verifying valid/invalid/inactive login, `hc_live_*` rejection, JWT across `api-1` & `api-2` via Nginx, Admin-only org/users RBAC, SLA `0`/`61` rejection, `audit_logs` `ORGANISATION_UPDATED`, self-deactivation/last-admin guards, immediate deactivation, and cross-org `404`).
+  - *Note*: Automated Antigravity Browser subagent could not attach to Chrome (`DevToolsActivePort` ENOENT on host); live HTTP SPA & API smoke checks via `http://localhost:8080` passed and manual browser walkthrough steps are provided for Step 10.
 
 #### `M2.2` — Policies CRUD, Handler Write-Only DOB Redaction & Audit Foundation
-- **Status**: `[ ]` Not Started
+- **Status**: `[x]` Approved by User (`2026-12-16`)
 - **Dependencies**: `M2.1`
 - **Scope**:
-  - `GET /api/v1/policies`, `POST /api/v1/policies`, `GET /api/v1/policies/:id`, `PATCH /api/v1/policies/:id`.
-  - Role-aware Policy DTO serializer (`E1`): `HANDLER` receives `policyholderDob: null` and `policyholderDobMasked: "••••-••-••"`; `ADJUSTER` and `ADMIN` receive `YYYY-MM-DD`.
-  - Preserving existing `policyholder_dob` when a `HANDLER` edits other fields (e.g., `excessAmount`) and omits DOB or submits masked placeholder; logging `POLICY_DOB_UPDATED` in `audit_logs` (visible only to `ADMIN`).
-  - React Policies list, create form, and edit drawer/page enforcing masked/write-only DOB UI for Handlers and clear DOB display for Adjusters/Admins.
+  - `GET /api/v1/policies` (search `q`, `coverType`, base64url keyset cursor pagination), `POST /api/v1/policies`, `GET /api/v1/policies/:id`, `PATCH /api/v1/policies/:id`.
+  - Central role-aware Policy DTO serializer (`server/src/domain/policyDto.ts`, `E1`): `HANDLER` receives `policyholderDob: null` and `policyholderDobMasked: "••••-••-••"` on all `POST`/`GET`/`PATCH` responses; `ADJUSTER` and `ADMIN` receive `YYYY-MM-DD`.
+  - Preserving existing `policyholder_dob` when a `HANDLER` edits other fields (e.g., `excessAmount`) and omits DOB or submits `null`/empty/`"••••-••-••"`; logging `POLICY_CREATED`, `POLICY_UPDATED`, and `POLICY_DOB_UPDATED` in `audit_logs` (Admin-only visibility).
+  - React Policies list, create modal, edit modal (enforcing masked/optional-replacement DOB UX for Handlers and clear DOB display for Adjusters/Admins), and detail modal.
 - **Measurable Acceptance Criteria**:
   1. `HANDLER` creates policy with `policyholderDob: "1985-04-12"` (`201`), then immediately `GET /policies/:id` returns `policyholderDob: null` and `policyholderDobMasked: "••••-••-••"`.
   2. `ADJUSTER` and `ADMIN` in the same org receive `policyholderDob: "1985-04-12"`.
   3. `HANDLER` updates `excessAmount` omitting DOB -> stored DOB remains `"1985-04-12"`.
   4. `HANDLER` from Org A requesting Org B policy ID receives `404`.
   5. Browser E2E verifies Handler cannot see DOB in UI or network payload, while Adjuster/Admin can.
-- **Automated Verification**: Integration RBAC/DOB redaction test suite + cross-org `404` tests + Antigravity Browser check.
-- **Evidence Log**: _Pending M2.2 execution._
+- **Automated Verification**: Integration RBAC/DOB redaction test suite + cross-org `404` tests + live Nginx smoke check.
+- **Evidence Log (`2026-12-16`)**:
+  - Verified in `m2-auth-org-users-policies.test.ts` (part of `27/27` passing in Docker `test-runner`): `HANDLER` `POST`/`GET`/`PATCH` responses mask DOB (`null` + `"••••-••-••"`) with zero raw DOB leakage; `ADJUSTER`/`ADMIN` receive `"1985-04-12"`; `ADJUSTER` write attempts return `403`; `HANDLER` partial `PATCH` omitting DOB / passing `null` / passing `"••••-••-••"` leaves MySQL `policyholder_dob` intact with `0` `POLICY_DOB_UPDATED` audits; explicit DOB update logs `POLICY_DOB_UPDATED` with before/after DOB in `audit_logs`; cross-org `GET`/`PATCH` returns `404`; client-supplied `organisationId` is ignored; search, `coverType`, and cursor pagination verified.
+  - Verified live via `http://localhost:8080`: SPA routes (`/`, `/login`, `/policies`, `/admin/users`, `/admin/settings`, `/claims`) return `200 text/html`; seeded `HH-3318402` returns masked DOB to `handler@heronhome.test`, `1978-06-14` to `adjuster@heronhome.test` & `admin@heronhome.test`, and `HTTP 404` to `admin@merlinproperty.test`.
 
 ---
 

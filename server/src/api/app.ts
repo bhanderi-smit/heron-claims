@@ -1,8 +1,14 @@
 import cors from 'cors';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import helmet from 'helmet';
+import { ZodError } from 'zod';
 import { getEnv } from '../config/env.js';
 import { checkReadiness } from '../infra/health.js';
+import { AppError } from './errors.js';
+import { createAuthRouter } from './routes/auth.js';
+import { createOrganisationRouter } from './routes/organisation.js';
+import { createPoliciesRouter } from './routes/policies.js';
+import { createUsersRouter } from './routes/users.js';
 
 export function createApp(): Express {
   const env = getEnv();
@@ -50,6 +56,12 @@ export function createApp(): Express {
     res.status(result.ready ? 200 : 503).json(result.body);
   });
 
+  // App REST API (/api/v1/*)
+  app.use('/api/v1/auth', createAuthRouter());
+  app.use('/api/v1/organisation', createOrganisationRouter());
+  app.use('/api/v1/users', createUsersRouter());
+  app.use('/api/v1/policies', createPoliciesRouter());
+
   app.use((_req: Request, res: Response) => {
     res.status(404).json({
       error: {
@@ -60,6 +72,45 @@ export function createApp(): Express {
   });
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof AppError) {
+      res.status(err.statusCode).json({
+        error: {
+          code: err.code,
+          message: err.message,
+          ...(err.details !== undefined ? { details: err.details } : {}),
+        },
+      });
+      return;
+    }
+
+    if (err instanceof ZodError) {
+      res.status(400).json({
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: err.issues[0]?.message ?? 'Request validation failed',
+          details: err.issues.map((issue) => ({
+            path: issue.path.join('.'),
+            message: issue.message,
+          })),
+        },
+      });
+      return;
+    }
+
+    if (
+      err instanceof SyntaxError &&
+      'status' in err &&
+      (err as { status?: number }).status === 400
+    ) {
+      res.status(400).json({
+        error: {
+          code: 'INVALID_JSON',
+          message: 'Request body contains malformed JSON',
+        },
+      });
+      return;
+    }
+
     console.error(`[${env.INSTANCE_ID}] Unhandled error:`, err);
     res.status(500).json({
       error: {

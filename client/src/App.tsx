@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
-import { Link, Outlet, useLocation } from 'react-router';
+import { Link } from 'react-router';
 import { getApiBaseUrl } from './config';
+import { useAuth } from './context/AuthContext';
 
 interface HealthReadyResponse {
   status: string;
@@ -41,7 +42,7 @@ export function StatusCard() {
 
   return (
     <section
-      className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs"
+      className="rounded-xl border border-slate-200 bg-white p-6 shadow-2xs"
       aria-label="Platform Readiness"
     >
       <div className="mb-4 flex items-center justify-between gap-4">
@@ -91,14 +92,57 @@ export function StatusCard() {
 }
 
 export function HomeView() {
+  const { user, organisation } = useAuth();
+
   return (
     <div className="flex flex-col gap-6">
       <div>
-        <h1 className="text-2xl font-bold tracking-tight text-slate-900">Heron Claims</h1>
+        <h1 className="text-2xl font-bold tracking-tight text-slate-900">
+          Welcome back{user ? `, ${user.fullName}` : ''}
+        </h1>
         <p className="mt-1 text-sm text-slate-600">
-          Multi-tenant property insurance claims management platform. Infrastructure foundation (M1.1 + M1.2) is active.
+          {organisation
+            ? `${organisation.name} • ${organisation.timezone} • ${organisation.currency} • ${organisation.acknowledgementBusinessDays} business-day acknowledgement SLA`
+            : 'Multi-tenant property insurance claims management platform.'}
         </p>
       </div>
+
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <Link
+          to="/policies"
+          className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs transition hover:border-slate-300"
+        >
+          <div className="text-sm font-semibold text-slate-900">Policies Directory</div>
+          <p className="mt-1 text-xs text-slate-600">
+            Browse policies, cover types, excesses, and role-enforced policyholder DOB privacy.
+          </p>
+        </Link>
+
+        {user?.role === 'ADMIN' && (
+          <>
+            <Link
+              to="/admin/users"
+              className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs transition hover:border-slate-300"
+            >
+              <div className="text-sm font-semibold text-slate-900">Users Management</div>
+              <p className="mt-1 text-xs text-slate-600">
+                Create and manage Handlers, Adjusters, and Admins for your organisation.
+              </p>
+            </Link>
+
+            <Link
+              to="/admin/settings"
+              className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs transition hover:border-slate-300"
+            >
+              <div className="text-sm font-semibold text-slate-900">Organisation Settings</div>
+              <p className="mt-1 text-xs text-slate-600">
+                Configure timezone, currency, and acknowledgement SLA business days.
+              </p>
+            </Link>
+          </>
+        )}
+      </div>
+
       <StatusCard />
     </div>
   );
@@ -107,53 +151,14 @@ export function HomeView() {
 export function ClaimsPlaceholderView() {
   return (
     <div className="flex flex-col gap-6">
-      <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
+      <section className="rounded-xl border border-slate-200 bg-white p-6 shadow-2xs">
         <h1 className="text-2xl font-bold tracking-tight text-slate-900">Claims Workspace</h1>
         <p className="mt-1 text-sm text-slate-600">
-          SPA deep-link routing via <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs">createBrowserRouter</code>{' '}
-          is active. Authentication, policies, and claims workflows will be enabled in Milestones M2–M5.
+          Claim PDF upload, local extraction, approval rules, and workflow transitions will be enabled in Milestones
+          M3–M5.
         </p>
       </section>
       <StatusCard />
-    </div>
-  );
-}
-
-export function RootLayout() {
-  const location = useLocation();
-  const isOverview = location.pathname === '/';
-  const isClaims = location.pathname.startsWith('/claims');
-
-  return (
-    <div className="flex min-h-screen flex-col bg-slate-50 text-slate-900 antialiased">
-      <header className="bg-slate-900 text-white shadow-xs">
-        <div className="mx-auto flex w-full max-w-5xl items-center justify-between px-6 py-3.5">
-          <Link to="/" className="text-base font-bold tracking-tight text-white">
-            Heron Claims
-          </Link>
-          <nav className="flex items-center gap-2" aria-label="Primary">
-            <Link
-              to="/"
-              className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
-                isOverview ? 'bg-slate-800 text-white' : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-              }`}
-            >
-              Overview
-            </Link>
-            <Link
-              to="/claims"
-              className={`rounded-md px-3 py-1.5 text-sm font-medium transition ${
-                isClaims ? 'bg-slate-800 text-white' : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-              }`}
-            >
-              Claims
-            </Link>
-          </nav>
-        </div>
-      </header>
-      <main className="mx-auto w-full max-w-5xl flex-1 px-6 py-8">
-        <Outlet />
-      </main>
     </div>
   );
 }

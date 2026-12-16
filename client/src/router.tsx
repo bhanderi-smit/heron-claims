@@ -1,18 +1,52 @@
 import { createBrowserRouter } from 'react-router';
-import { ClaimsPlaceholderView, HomeView, RootLayout } from './App';
+import { ClaimsPlaceholderView, HomeView } from './App';
+import { AppShell } from './components/AppShell';
+import { RequireAuth, RequireRole } from './components/RouteGuards';
+import { LoginPage } from './pages/LoginPage';
+import { OrgSettingsPage } from './pages/OrgSettingsPage';
+import { PoliciesPage } from './pages/PoliciesPage';
+import { UsersPage } from './pages/UsersPage';
 
 export const router = createBrowserRouter([
   {
+    path: '/login',
+    element: <LoginPage />,
+  },
+  {
     path: '/',
-    element: <RootLayout />,
+    element: (
+      <RequireAuth>
+        <AppShell />
+      </RequireAuth>
+    ),
     children: [
       {
         index: true,
         element: <HomeView />,
       },
       {
+        path: 'policies',
+        element: <PoliciesPage />,
+      },
+      {
         path: 'claims/*',
         element: <ClaimsPlaceholderView />,
+      },
+      {
+        path: 'admin/users',
+        element: (
+          <RequireRole roles={['ADMIN']}>
+            <UsersPage />
+          </RequireRole>
+        ),
+      },
+      {
+        path: 'admin/settings',
+        element: (
+          <RequireRole roles={['ADMIN']}>
+            <OrgSettingsPage />
+          </RequireRole>
+        ),
       },
       {
         path: '*',
