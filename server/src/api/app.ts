@@ -13,9 +13,11 @@ import { createApprovalRulesRouter } from './routes/approvalRules.js';
 import { createAuditLogsRouter } from './routes/auditLogs.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createClaimsRouter } from './routes/claims.js';
+import { createExportsRouter } from './routes/exports.js';
 import { createOrganisationRouter } from './routes/organisation.js';
 import { createPoliciesRouter } from './routes/policies.js';
 import { createPublicClaimsRouter } from './routes/publicClaims.js';
+import { createReportsRouter } from './routes/reports.js';
 import { createUsersRouter } from './routes/users.js';
 import { createWebhooksRouter } from './routes/webhooks.js';
 
@@ -108,6 +110,8 @@ export function createApp(): Express {
   app.use('/api/v1/api-keys', createApiKeysRouter());
   app.use('/api/v1/webhooks', createWebhooksRouter());
   app.use('/api/v1/audit-logs', createAuditLogsRouter());
+  app.use('/api/v1/reports', createReportsRouter());
+  app.use('/api/v1/exports', createExportsRouter());
   app.use('/api/v1/claims', createClaimsRouter());
 
   app.use((_req: Request, res: Response) => {

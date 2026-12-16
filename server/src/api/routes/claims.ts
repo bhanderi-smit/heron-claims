@@ -20,12 +20,13 @@ import {
 } from '../../domain/claimDto.js';
 import { generateClaimReference } from '../../domain/claimReference.js';
 import { buildClaimVisibilityWhere, type ClaimVisibilityActor } from '../../domain/claimVisibility.js';
-import { calculateAcknowledgementDeadline, getLocalDayBoundsUtc } from '../../domain/deadlines.js';
+import { calculateAcknowledgementDeadline } from '../../domain/deadlines.js';
 import type { CoverType, DecisionType, UserRole } from '../../domain/enums.js';
 import { calculateAmountPayable, fromMinorUnits, toMinorUnits } from '../../domain/money.js';
 import {
   acknowledgeClaimSchema,
   approveClaimSchema,
+  createClaimExportSchema,
   denyClaimSchema,
   listClaimsQuerySchema,
   patchClaimSchema,
@@ -39,6 +40,7 @@ import {
 import { generateUuidV7 } from '../../domain/uuid.js';
 import { getDbPool } from '../../infra/db.js';
 import {
+  enqueueCsvExportJob,
   enqueueEmailNotificationJob,
   enqueuePdfExtractionJob,
   type EmailNotificationJobData,
@@ -60,8 +62,10 @@ import { badRequest, conflict, forbidden, notFound, unprocessableEntity } from '
 import { requireAuth, requireRoles } from '../middleware/auth.js';
 import { uploadClaimPdfSingle, validateUploadedPdf } from '../middleware/upload.js';
 import { writeAuditLog } from '../services/audit.js';
+import { buildClaimFilterWhere } from '../services/claimFilters.js';
 import { recordClaimPayment } from '../services/payments.js';
 import { dispatchWebhookEventSafely } from '../services/webhooks.js';
+import { toExportJobDto, type ExportJobRow } from './exports.js';
 
 type ClaimQueryRow = ClaimJoinedRow & RowDataPacket;
 type ClaimAuditQueryRow = ClaimAuditRow & RowDataPacket;
@@ -173,10 +177,6 @@ function toRealtimeClaimPayload(
     updatedAt: dto.updatedAt,
     eventKind,
   };
-}
-
-function escapeLike(input: string): string {
-  return input.replace(/[\\%_]/g, '\\$&');
 }
 
 function normalizeDateOnly(val: Date | string | null): string | null {
@@ -645,6 +645,123 @@ export function createClaimsRouter(): Router {
     },
   );
 
+  // POST /api/v1/claims/exports — Create async CSV export job honoring active filters & role scope
+  router.post('/exports', async (req: Request, res: Response) => {
+    const auth = req.auth!;
+    const rawInput =
+      req.body && typeof req.body === 'object' && Object.keys(req.body as Record<string, unknown>).length > 0
+        ? req.body
+        : req.query;
+    const filters = createClaimExportSchema.parse(rawInput);
+
+    const pool = getDbPool();
+    const exportJobId = generateUuidV7();
+    const now = new Date();
+
+    await pool.execute(
+      `INSERT INTO export_jobs (
+         id, organisation_id, requested_by_user_id, filters_json, status, created_at
+       ) VALUES (?, ?, ?, ?, 'QUEUED', ?)`,
+      [exportJobId, auth.organisationId, auth.userId, JSON.stringify(filters), now],
+    );
+
+    try {
+      await enqueueCsvExportJob({
+        exportJobId,
+        organisationId: auth.organisationId,
+        requestedByUserId: auth.userId,
+      });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message.slice(0, 500) : 'Failed to enqueue CSV export job';
+      await pool.execute(
+        `UPDATE export_jobs
+         SET status = 'FAILED', error_message = ?, completed_at = ?
+         WHERE id = ? AND organisation_id = ?`,
+        [message, new Date(), exportJobId, auth.organisationId],
+      );
+    }
+
+    const [rows] = await pool.execute<ExportJobRow[]>(
+      `SELECT
+         id, organisation_id, requested_by_user_id, filters_json,
+         status, row_count, s3_key, error_message, created_at, completed_at
+       FROM export_jobs
+       WHERE id = ? AND organisation_id = ?
+       LIMIT 1`,
+      [exportJobId, auth.organisationId],
+    );
+
+    res.status(202).json({
+      exportJob: toExportJobDto(rows[0]!),
+    });
+  });
+
+  // GET /api/v1/claims/count — Exact total count matching active filters & role visibility
+  router.get('/count', async (req: Request, res: Response) => {
+    const auth = req.auth!;
+    const filters = createClaimExportSchema.parse(req.query);
+    const pool = getDbPool();
+    const now = new Date();
+
+    const hasExtraFilters =
+      filters.status !== undefined ||
+      filters.approverId !== undefined ||
+      filters.typeOfLoss !== undefined ||
+      filters.policyId !== undefined ||
+      filters.extractionStatus !== undefined ||
+      filters.receivedFrom !== undefined ||
+      filters.receivedTo !== undefined ||
+      filters.overdueOnly === true ||
+      filters.q !== undefined;
+
+    // Fast index-backed UNION count for unfiltered Adjuster view at 200k+ scale
+    if (auth.role === 'ADJUSTER' && !hasExtraFilters) {
+      const [rows] = await pool.execute<CountRow[]>(
+        `SELECT COUNT(*) AS cnt FROM (
+           SELECT c.id
+           FROM claims c
+           WHERE c.organisation_id = ?
+             AND c.status = 'IN_ASSESSMENT'
+             AND c.acknowledged_by_user_id IS NOT NULL
+             AND c.acknowledged_by_user_id <> ?
+             AND (
+               c.approver_group_type = 'ALL_ADJUSTERS'
+               OR EXISTS (
+                 SELECT 1 FROM claim_approver_assignments caa
+                 WHERE caa.claim_id = c.id
+                   AND caa.assessment_cycle = c.assessment_cycle
+                   AND caa.user_id = ?
+               )
+             )
+           UNION
+           SELECT cdh.claim_id AS id
+           FROM claim_decider_history cdh
+           WHERE cdh.organisation_id = ?
+             AND cdh.user_id = ?
+         ) adj_visible`,
+        [auth.organisationId, auth.userId, auth.userId, auth.organisationId, auth.userId],
+      );
+      res.status(200).json({ totalCount: Number(rows[0]?.cnt ?? 0) });
+      return;
+    }
+
+    const built = await buildClaimFilterWhere(pool, auth, filters, now, 'c');
+    if (built.emptyResult) {
+      res.status(200).json({ totalCount: 0 });
+      return;
+    }
+
+    const [rows] = await pool.execute<CountRow[]>(
+      `SELECT COUNT(*) AS cnt
+       FROM claims c
+       WHERE ${built.conditions.join(' AND ')}`,
+      built.params,
+    );
+
+    res.status(200).json({ totalCount: Number(rows[0]?.cnt ?? 0) });
+  });
+
   // GET /api/v1/claims — Tenant & Adjuster-scoped list with filters, sorting & keyset pagination
   router.get('/', async (req: Request, res: Response) => {
     const auth = req.auth!;
@@ -652,169 +769,177 @@ export function createClaimsRouter(): Router {
     const pool = getDbPool();
     const now = new Date();
 
-    const vis = buildClaimVisibilityWhere(auth, 'c');
-    const conditions: string[] = [vis.sql];
-    const params: Array<string | number | Date | null> = [...vis.params];
+    const built = await buildClaimFilterWhere(
+      pool,
+      auth,
+      {
+        status: query.status,
+        approverId: query.approverId,
+        typeOfLoss: query.typeOfLoss,
+        policyId: query.policyId,
+        extractionStatus: query.extractionStatus,
+        receivedFrom: query.receivedFrom,
+        receivedTo: query.receivedTo,
+        overdueOnly: query.overdueOnly,
+        q: query.q,
+      },
+      now,
+      'c',
+    );
 
-    if (query.status !== undefined) {
-      conditions.push('c.status = ?');
-      params.push(query.status);
+    if (built.emptyResult) {
+      const effectiveSize = query.pageSize ?? query.limit;
+      res.status(200).json({
+        data: [],
+        nextCursor: null,
+        hasMore: false,
+        ...(query.page !== undefined
+          ? {
+              pagination: {
+                mode: 'page' as const,
+                page: query.page,
+                pageSize: effectiveSize,
+                maxPage: 100,
+                hasPrevious: query.page > 1,
+                hasNext: false,
+              },
+            }
+          : {}),
+      });
+      return;
     }
 
-    if (query.approverId !== undefined) {
-      const [targetUserRows] = await pool.execute<UserRoleActiveRow[]>(
-        `SELECT id, role, is_active
-         FROM users
-         WHERE id = ? AND organisation_id = ?
-         LIMIT 1`,
-        [query.approverId, auth.organisationId],
-      );
-      const targetUser = targetUserRows[0];
-      if (
-        !targetUser ||
-        !Boolean(targetUser.is_active) ||
-        (targetUser.role !== 'ADJUSTER' && targetUser.role !== 'ADMIN')
-      ) {
-        const effectiveSize = query.pageSize ?? query.limit;
-        res.status(200).json({
-          data: [],
-          nextCursor: null,
-          hasMore: false,
-          ...(query.page !== undefined
-            ? {
-                pagination: {
-                  mode: 'page' as const,
-                  page: query.page,
-                  pageSize: effectiveSize,
-                  maxPage: 100,
-                  hasPrevious: query.page > 1,
-                  hasNext: false,
-                },
-              }
-            : {}),
-        });
-        return;
-      }
-
-      conditions.push(`(
-        c.status = 'IN_ASSESSMENT'
-        AND c.acknowledged_by_user_id IS NOT NULL
-        AND c.acknowledged_by_user_id <> ?
-        AND (
-          EXISTS (
-            SELECT 1
-            FROM claim_approver_assignments caa_f
-            WHERE caa_f.claim_id = c.id
-              AND caa_f.assessment_cycle = c.assessment_cycle
-              AND caa_f.user_id = ?
-          )
-          OR (c.approver_group_type = 'ALL_ADJUSTERS' AND ? = 'ADJUSTER')
-          OR (c.approver_group_type = 'ALL_ADMINS' AND ? = 'ADMIN')
-        )
-      )`);
-      params.push(targetUser.id, targetUser.id, targetUser.role, targetUser.role);
-    }
-
-    if (query.typeOfLoss !== undefined) {
-      conditions.push('c.type_of_loss = ?');
-      params.push(query.typeOfLoss);
-    }
-
-    if (query.policyId !== undefined) {
-      conditions.push('c.policy_id = ?');
-      params.push(query.policyId);
-    }
-
-    if (query.extractionStatus !== undefined) {
-      conditions.push('c.extraction_status = ?');
-      params.push(query.extractionStatus);
-    }
-
-    if (query.receivedFrom !== undefined || query.receivedTo !== undefined) {
-      const [orgRows] = await pool.execute<OrgTimezoneRow[]>(
-        `SELECT timezone FROM organisations WHERE id = ? LIMIT 1`,
-        [auth.organisationId],
-      );
-      const orgTimezone = orgRows[0]?.timezone ?? 'Europe/London';
-      if (query.receivedFrom !== undefined) {
-        const { startUtc } = getLocalDayBoundsUtc(query.receivedFrom, orgTimezone);
-        conditions.push('c.received_at >= ?');
-        params.push(startUtc);
-      }
-      if (query.receivedTo !== undefined) {
-        const { endUtc } = getLocalDayBoundsUtc(query.receivedTo, orgTimezone);
-        conditions.push('c.received_at <= ?');
-        params.push(endUtc);
-      }
-    }
-
-    if (query.overdueOnly === true) {
-      conditions.push(`c.status = 'REPORTED' AND c.acknowledgement_deadline_at < ?`);
-      params.push(now);
-    }
-
-    if (query.q !== undefined) {
-      const pattern = `%${escapeLike(query.q)}%`;
-      conditions.push(
-        `(c.claim_reference LIKE ? ESCAPE "\\\\" OR c.policy_number_value LIKE ? ESCAPE "\\\\" OR c.policyholder_name_value LIKE ? ESCAPE "\\\\")`,
-      );
-      params.push(pattern, pattern, pattern);
-    }
+    const { conditions, params } = built;
 
     const dirSql = query.sortDir === 'asc' ? 'ASC' : 'DESC';
     const op = query.sortDir === 'asc' ? '>' : '<';
-
-    let orderBySql: string;
-    if (query.sortBy === 'receivedAt') {
-      orderBySql = `c.received_at ${dirSql}, c.id ${dirSql}`;
-    } else if (query.sortBy === 'acknowledgementDeadlineAt') {
-      orderBySql = `c.acknowledgement_deadline_at ${dirSql}, c.id ${dirSql}`;
-    } else {
-      // Push NULL amount_claimed to the end regardless of asc/desc direction
-      orderBySql = `(c.amount_claimed IS NULL) ASC, c.amount_claimed ${dirSql}, c.id ${dirSql}`;
-    }
-
-    if (query.cursor !== undefined) {
-      const decoded = decodeClaimCursor(query.cursor, query.sortBy, query.sortDir);
-      if (!decoded) {
-        throw badRequest('INVALID_CURSOR', 'Invalid pagination cursor');
-      }
-
-      if (query.sortBy === 'receivedAt' || query.sortBy === 'acknowledgementDeadlineAt') {
-        const col = query.sortBy === 'receivedAt' ? 'c.received_at' : 'c.acknowledgement_deadline_at';
-        const cursorDate = decoded.v ? new Date(decoded.v) : null;
-        if (!cursorDate || Number.isNaN(cursorDate.getTime())) {
-          throw badRequest('INVALID_CURSOR', 'Invalid cursor timestamp');
-        }
-        conditions.push(`(${col} ${op} ? OR (${col} = ? AND c.id ${op} ?))`);
-        params.push(cursorDate, cursorDate, decoded.id);
-      } else {
-        // amountClaimed cursor with NULLs always last
-        if (decoded.v === null) {
-          conditions.push(`(c.amount_claimed IS NULL AND c.id ${op} ?)`);
-          params.push(decoded.id);
-        } else {
-          conditions.push(
-            `(c.amount_claimed IS NULL OR c.amount_claimed ${op} ? OR (c.amount_claimed = ? AND c.id ${op} ?))`,
-          );
-          params.push(decoded.v, decoded.v, decoded.id);
-        }
-      }
-    }
-
     const effectiveLimit = query.pageSize ?? query.limit;
     const isNumberedPage = query.page !== undefined;
     const offset = isNumberedPage ? (query.page! - 1) * effectiveLimit : 0;
     const fetchLimit = effectiveLimit + 1;
 
-    const [rows] = await pool.execute<ClaimQueryRow[]>(
-      `SELECT ${CLAIM_SELECT_COLUMNS}
-       ${CLAIM_BASE_JOINS}
-       WHERE ${conditions.join(' AND ')}
-       ORDER BY ${orderBySql}
-       LIMIT ${fetchLimit}${isNumberedPage ? ` OFFSET ${offset}` : ''}`,
-      params,
-    );
+    const decodedCursor =
+      query.cursor !== undefined
+        ? decodeClaimCursor(query.cursor, query.sortBy, query.sortDir)
+        : null;
+    if (query.cursor !== undefined && !decodedCursor) {
+      throw badRequest('INVALID_CURSOR', 'Invalid pagination cursor');
+    }
+
+    let rows: ClaimQueryRow[];
+
+    if (query.sortBy === 'amountClaimed') {
+      // Index-native sort using idx_claims_org_amount (organisation_id, amount_claimed DESC, id DESC)
+      // with NULL amounts always placed last and ZERO filesort on 200k+ rows.
+      const baseWhere = conditions.join(' AND ');
+
+      if (!isNumberedPage) {
+        if (decodedCursor && decodedCursor.v === null) {
+          const [nullRows] = await pool.execute<ClaimQueryRow[]>(
+            `SELECT ${CLAIM_SELECT_COLUMNS}
+             ${CLAIM_BASE_JOINS}
+             WHERE ${baseWhere} AND c.amount_claimed IS NULL AND c.id ${op} ?
+             ORDER BY c.id ${dirSql}
+             LIMIT ${fetchLimit}`,
+            [...params, decodedCursor.id],
+          );
+          rows = nullRows;
+        } else {
+          const phase1Conds = [...conditions, 'c.amount_claimed IS NOT NULL'];
+          const phase1Params = [...params];
+          if (decodedCursor && decodedCursor.v !== null) {
+            phase1Conds.push(
+              `(c.amount_claimed ${op} ? OR (c.amount_claimed = ? AND c.id ${op} ?))`,
+            );
+            phase1Params.push(decodedCursor.v, decodedCursor.v, decodedCursor.id);
+          }
+
+          const [nonNullRows] = await pool.execute<ClaimQueryRow[]>(
+            `SELECT ${CLAIM_SELECT_COLUMNS}
+             ${CLAIM_BASE_JOINS}
+             WHERE ${phase1Conds.join(' AND ')}
+             ORDER BY c.amount_claimed ${dirSql}, c.id ${dirSql}
+             LIMIT ${fetchLimit}`,
+            phase1Params,
+          );
+
+          rows = nonNullRows;
+          if (rows.length < fetchLimit) {
+            const remaining = fetchLimit - rows.length;
+            const [nullRows] = await pool.execute<ClaimQueryRow[]>(
+              `SELECT ${CLAIM_SELECT_COLUMNS}
+               ${CLAIM_BASE_JOINS}
+               WHERE ${baseWhere} AND c.amount_claimed IS NULL
+               ORDER BY c.id ${dirSql}
+               LIMIT ${remaining}`,
+              params,
+            );
+            rows = [...rows, ...nullRows];
+          }
+        }
+      } else if (query.sortDir === 'desc') {
+        // MySQL naturally orders NULLs last on DESC, walking idx_claims_org_amount directly
+        const [descRows] = await pool.execute<ClaimQueryRow[]>(
+          `SELECT ${CLAIM_SELECT_COLUMNS}
+           ${CLAIM_BASE_JOINS}
+           WHERE ${baseWhere}
+           ORDER BY c.amount_claimed DESC, c.id DESC
+           LIMIT ${fetchLimit} OFFSET ${offset}`,
+          params,
+        );
+        rows = descRows;
+      } else {
+        const [nonNullRows] = await pool.execute<ClaimQueryRow[]>(
+          `SELECT ${CLAIM_SELECT_COLUMNS}
+           ${CLAIM_BASE_JOINS}
+           WHERE ${baseWhere} AND c.amount_claimed IS NOT NULL
+           ORDER BY c.amount_claimed ASC, c.id ASC
+           LIMIT ${fetchLimit} OFFSET ${offset}`,
+          params,
+        );
+        rows = nonNullRows;
+        if (rows.length < fetchLimit) {
+          const [cntRows] = await pool.execute<CountRow[]>(
+            `SELECT COUNT(*) AS cnt FROM claims c WHERE ${baseWhere} AND c.amount_claimed IS NOT NULL`,
+            params,
+          );
+          const nonNullCount = Number(cntRows[0]?.cnt ?? 0);
+          const nullOffset = Math.max(0, offset - nonNullCount);
+          const remaining = fetchLimit - rows.length;
+          const [nullRows] = await pool.execute<ClaimQueryRow[]>(
+            `SELECT ${CLAIM_SELECT_COLUMNS}
+             ${CLAIM_BASE_JOINS}
+             WHERE ${baseWhere} AND c.amount_claimed IS NULL
+             ORDER BY c.id ASC
+             LIMIT ${remaining} OFFSET ${nullOffset}`,
+            params,
+          );
+          rows = [...rows, ...nullRows];
+        }
+      }
+    } else {
+      const col = query.sortBy === 'receivedAt' ? 'c.received_at' : 'c.acknowledgement_deadline_at';
+      const orderBySql = `${col} ${dirSql}, c.id ${dirSql}`;
+
+      if (decodedCursor) {
+        const cursorDate = decodedCursor.v ? new Date(decodedCursor.v) : null;
+        if (!cursorDate || Number.isNaN(cursorDate.getTime())) {
+          throw badRequest('INVALID_CURSOR', 'Invalid cursor timestamp');
+        }
+        conditions.push(`(${col} ${op} ? OR (${col} = ? AND c.id ${op} ?))`);
+        params.push(cursorDate, cursorDate, decodedCursor.id);
+      }
+
+      const [stdRows] = await pool.execute<ClaimQueryRow[]>(
+        `SELECT ${CLAIM_SELECT_COLUMNS}
+         ${CLAIM_BASE_JOINS}
+         WHERE ${conditions.join(' AND ')}
+         ORDER BY ${orderBySql}
+         LIMIT ${fetchLimit}${isNumberedPage ? ` OFFSET ${offset}` : ''}`,
+        params,
+      );
+      rows = stdRows;
+    }
 
     const hasMore = rows.length > effectiveLimit;
     const pageRows = hasMore ? rows.slice(0, effectiveLimit) : rows;

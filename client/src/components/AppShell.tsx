@@ -72,6 +72,12 @@ export function AppShell() {
       heading: 'Governance',
       items: [
         {
+          to: '/admin/reports',
+          label: 'Reports',
+          description: 'Monthly SLA, financials & settlement KPIs',
+          active: location.pathname.startsWith('/admin/reports'),
+        },
+        {
           to: '/admin/approval-rules',
           label: 'Approval Rules',
           description: 'Ordered routing & auto-deny thresholds',

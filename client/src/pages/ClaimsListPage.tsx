@@ -1,10 +1,10 @@
-import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useState } from 'react';
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { ClaimUploadModal } from '../components/ClaimUploadModal';
 import { useAuth } from '../context/AuthContext';
 import { useClaimsSocket } from '../context/SocketContext';
-import { apiFetch } from '../lib/api';
+import { apiFetch, apiFetchBlob } from '../lib/api';
 import {
   CLAIM_PRIORITY_LABELS,
   CLAIM_PRIORITY_STYLES,
@@ -19,6 +19,8 @@ import {
 } from '../lib/claims';
 import { formatCurrencyAmount } from '../lib/timezones';
 import type {
+  ExportJobDto,
+  ExportReadyEvent,
   PaginatedClaimsResponse,
   PaginatedPoliciesResponse,
   UserDto,
@@ -26,7 +28,7 @@ import type {
 
 export function ClaimsListPage() {
   const { user, organisation } = useAuth();
-  const { isConnected: isSocketConnected } = useClaimsSocket();
+  const { socket, isConnected: isSocketConnected } = useClaimsSocket();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
 
@@ -47,6 +49,9 @@ export function ClaimsListPage() {
   const [pageNumber, setPageNumber] = useState(1);
   const [pageSize, setPageSize] = useState(25);
   const [showUploadModal, setShowUploadModal] = useState(false);
+  const [activeExportJob, setActiveExportJob] = useState<ExportJobDto | null>(null);
+  const [exportDownloadError, setExportDownloadError] = useState<string | null>(null);
+  const [isDownloadingCsv, setIsDownloadingCsv] = useState(false);
 
   const canUpload = user?.role === 'HANDLER' || user?.role === 'ADMIN';
   const isAdmin = user?.role === 'ADMIN';
@@ -145,6 +150,39 @@ export function ClaimsListPage() {
     },
   });
 
+  const totalCountQuery = useQuery({
+    queryKey: [
+      'claims',
+      'count',
+      search.trim(),
+      statusFilter,
+      approverFilter,
+      lossFilter,
+      policyFilter,
+      extractionFilter,
+      receivedFrom,
+      receivedTo,
+      overdueOnly,
+    ],
+    enabled: !dateRangeInvalid,
+    queryFn: () => {
+      const params = new URLSearchParams();
+      if (search.trim()) params.set('q', search.trim());
+      if (statusFilter) params.set('status', statusFilter);
+      if (approverFilter) params.set('approverId', approverFilter);
+      if (lossFilter) params.set('typeOfLoss', lossFilter);
+      if (policyFilter) params.set('policyId', policyFilter);
+      if (extractionFilter) params.set('extractionStatus', extractionFilter);
+      if (receivedFrom) params.set('receivedFrom', receivedFrom);
+      if (receivedTo) params.set('receivedTo', receivedTo);
+      if (overdueOnly) params.set('overdueOnly', 'true');
+      const qs = params.toString();
+      return apiFetch<{ totalCount: number }>(`/api/v1/claims/count${qs ? `?${qs}` : ''}`);
+    },
+  });
+
+  const totalCount = totalCountQuery.data?.totalCount ?? null;
+
   const claims =
     paginationMode === 'cursor'
       ? (cursorQuery.data?.pages.flatMap((p) => p.data) ?? [])
@@ -180,12 +218,109 @@ export function ClaimsListPage() {
     setPageNumber(1);
   };
 
+  const buildExportFilterPayload = () => {
+    const payload: Record<string, unknown> = {};
+    if (search.trim()) payload.q = search.trim();
+    if (statusFilter) payload.status = statusFilter;
+    if (approverFilter) payload.approverId = approverFilter;
+    if (lossFilter) payload.typeOfLoss = lossFilter;
+    if (policyFilter) payload.policyId = policyFilter;
+    if (extractionFilter) payload.extractionStatus = extractionFilter;
+    if (receivedFrom) payload.receivedFrom = receivedFrom;
+    if (receivedTo) payload.receivedTo = receivedTo;
+    if (overdueOnly) payload.overdueOnly = true;
+    return payload;
+  };
+
+  const createExportMutation = useMutation({
+    mutationFn: () =>
+      apiFetch<{ exportJob: ExportJobDto }>('/api/v1/claims/exports', {
+        method: 'POST',
+        body: buildExportFilterPayload(),
+      }),
+    onSuccess: (res) => {
+      setExportDownloadError(null);
+      setActiveExportJob(res.exportJob);
+    },
+    onError: (err) => {
+      setExportDownloadError(err instanceof Error ? err.message : 'Failed to start CSV export');
+    },
+  });
+
+  const exportInFlight =
+    activeExportJob !== null &&
+    (activeExportJob.status === 'QUEUED' || activeExportJob.status === 'PROCESSING');
+
+  const exportPollQuery = useQuery({
+    queryKey: ['export-job', activeExportJob?.id],
+    enabled: exportInFlight,
+    queryFn: () => apiFetch<{ exportJob: ExportJobDto }>(`/api/v1/exports/${activeExportJob!.id}`),
+    refetchInterval: exportInFlight ? 2000 : false,
+  });
+
+  useEffect(() => {
+    if (exportPollQuery.data?.exportJob) {
+      setActiveExportJob(exportPollQuery.data.exportJob);
+    }
+  }, [exportPollQuery.data]);
+
+  useEffect(() => {
+    if (!socket || !activeExportJob) return;
+    const handleExportReady = (payload: ExportReadyEvent) => {
+      if (payload.exportJobId !== activeExportJob.id) return;
+      setActiveExportJob((prev) =>
+        prev
+          ? {
+              ...prev,
+              status: payload.status,
+              rowCount: payload.rowCount,
+              downloadUrl: payload.downloadUrl,
+              errorMessage: payload.errorMessage,
+              completedAt: payload.completedAt,
+            }
+          : prev,
+      );
+    };
+    socket.on('export:ready', handleExportReady);
+    return () => {
+      socket.off('export:ready', handleExportReady);
+    };
+  }, [socket, activeExportJob?.id]);
+
+  const handleDownloadExportCsv = async () => {
+    if (!activeExportJob?.downloadUrl) return;
+    setIsDownloadingCsv(true);
+    setExportDownloadError(null);
+    try {
+      const blob = await apiFetchBlob(activeExportJob.downloadUrl);
+      const url = window.URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `claims-export-${activeExportJob.id.slice(0, 8)}.csv`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.URL.revokeObjectURL(url);
+    } catch (err) {
+      setExportDownloadError(err instanceof Error ? err.message : 'Failed to download CSV export');
+    } finally {
+      setIsDownloadingCsv(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
             <h1 className="text-2xl font-bold tracking-tight text-slate-900">Claims</h1>
+            <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-xs font-semibold text-slate-700">
+              {totalCountQuery.isLoading
+                ? 'Counting…'
+                : totalCount !== null
+                  ? `${totalCount.toLocaleString()} ${hasActiveFilters ? 'matching' : 'total'}`
+                  : '—'}
+            </span>
             <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
               <span
                 className={`h-2 w-2 rounded-full ${isSocketConnected ? 'bg-emerald-500' : 'bg-amber-400'}`}
@@ -201,16 +336,98 @@ export function ClaimsListPage() {
           </p>
         </div>
 
-        {canUpload && (
+        <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
-            onClick={() => setShowUploadModal(true)}
-            className="cursor-pointer rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white transition hover:bg-slate-800"
+            disabled={dateRangeInvalid || createExportMutation.isPending || exportInFlight}
+            onClick={() => createExportMutation.mutate()}
+            className="cursor-pointer rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-semibold text-slate-800 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
           >
-            Upload Claim PDF
+            {createExportMutation.isPending
+              ? 'Queuing export…'
+              : exportInFlight
+                ? 'Exporting CSV…'
+                : 'Export CSV'}
           </button>
-        )}
+
+          {canUpload && (
+            <button
+              type="button"
+              onClick={() => setShowUploadModal(true)}
+              className="cursor-pointer rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white transition hover:bg-slate-800"
+            >
+              Upload Claim PDF
+            </button>
+          )}
+        </div>
       </div>
+
+      {/* Live Async CSV Export Status Banner */}
+      {(activeExportJob || exportDownloadError) && (
+        <div
+          role="status"
+          className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-sm ${
+            activeExportJob?.status === 'READY'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+              : activeExportJob?.status === 'FAILED' || exportDownloadError
+                ? 'border-red-200 bg-red-50 text-red-800'
+                : 'border-sky-200 bg-sky-50 text-sky-900'
+          }`}
+        >
+          <div className="flex items-center gap-2.5">
+            {exportInFlight && (
+              <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-sky-600" aria-hidden="true" />
+            )}
+            <div>
+              {activeExportJob?.status === 'QUEUED' && (
+                <span>CSV export queued for your current filters…</span>
+              )}
+              {activeExportJob?.status === 'PROCESSING' && (
+                <span>Streaming matching claims to CSV in the background…</span>
+              )}
+              {activeExportJob?.status === 'READY' && (
+                <span>
+                  CSV export ready:{' '}
+                  <strong>{(activeExportJob.rowCount ?? 0).toLocaleString()}</strong> claim row
+                  {activeExportJob.rowCount === 1 ? '' : 's'}
+                  {user?.role === 'HANDLER' ? ' (policyholder DOB omitted per privacy policy)' : ''}.
+                </span>
+              )}
+              {activeExportJob?.status === 'FAILED' && (
+                <span>
+                  CSV export failed: {activeExportJob.errorMessage ?? 'Unexpected error'}
+                </span>
+              )}
+              {exportDownloadError && (
+                <div className="text-xs font-medium text-red-700">{exportDownloadError}</div>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {activeExportJob?.status === 'READY' && activeExportJob.downloadUrl && (
+              <button
+                type="button"
+                disabled={isDownloadingCsv}
+                onClick={() => void handleDownloadExportCsv()}
+                className="cursor-pointer rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-800 disabled:opacity-60"
+              >
+                {isDownloadingCsv ? 'Downloading…' : 'Download CSV'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setActiveExportJob(null);
+                setExportDownloadError(null);
+              }}
+              className="cursor-pointer rounded-md border border-slate-300/80 bg-white/80 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-white"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Filters, Date Range & Pagination Controls */}
       <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 shadow-2xs">
@@ -599,16 +816,30 @@ export function ClaimsListPage() {
         </div>
 
         {/* Cursor Pagination Footer */}
-        {paginationMode === 'cursor' && cursorQuery.hasNextPage && (
-          <div className="border-t border-slate-100 bg-slate-50/50 px-4 py-3 text-center">
-            <button
-              type="button"
-              onClick={() => void cursorQuery.fetchNextPage()}
-              disabled={cursorQuery.isFetchingNextPage}
-              className="cursor-pointer rounded-md border border-slate-300 bg-white px-4 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
-            >
-              {cursorQuery.isFetchingNextPage ? 'Loading more…' : 'Load more claims'}
-            </button>
+        {paginationMode === 'cursor' && (claims.length > 0 || cursorQuery.hasNextPage) && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 bg-slate-50/50 px-4 py-3 text-xs text-slate-600">
+            <span>
+              Showing <strong>{claims.length.toLocaleString()}</strong>
+              {totalCount !== null ? (
+                <>
+                  {' '}
+                  of <strong>{totalCount.toLocaleString()}</strong>{' '}
+                  {hasActiveFilters ? 'matching claims' : 'claims'}
+                </>
+              ) : (
+                ' claims'
+              )}
+            </span>
+            {cursorQuery.hasNextPage && (
+              <button
+                type="button"
+                onClick={() => void cursorQuery.fetchNextPage()}
+                disabled={cursorQuery.isFetchingNextPage}
+                className="cursor-pointer rounded-md border border-slate-300 bg-white px-4 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+              >
+                {cursorQuery.isFetchingNextPage ? 'Loading more…' : 'Load more claims'}
+              </button>
+            )}
           </div>
         )}
 
@@ -616,7 +847,24 @@ export function ClaimsListPage() {
         {paginationMode === 'page' && (
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 bg-slate-50/50 px-4 py-3 text-xs text-slate-600">
             <span>
-              Page <strong>{pageNumber}</strong> (max 100; switch to Cursor for deeper browsing)
+              Page <strong>{pageNumber}</strong>
+              {totalCount !== null ? (
+                <>
+                  {' '}
+                  of{' '}
+                  <strong>
+                    {Math.max(1, Math.min(100, Math.ceil(totalCount / pageSize))).toLocaleString()}
+                  </strong>{' '}
+                  ({totalCount.toLocaleString()}{' '}
+                  {hasActiveFilters ? 'matching claims' : 'total claims'};{' '}
+                  {Math.ceil(totalCount / pageSize) > 100
+                    ? 'capped at 100 pages — switch to Cursor for deeper browsing'
+                    : 'switch to Cursor for infinite scroll'}
+                  )
+                </>
+              ) : (
+                ' (max 100; switch to Cursor for deeper browsing)'
+              )}
             </span>
             <div className="flex items-center gap-2">
               <button

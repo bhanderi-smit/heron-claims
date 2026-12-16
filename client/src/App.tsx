@@ -131,6 +131,16 @@ export function HomeView() {
         {user?.role === 'ADMIN' && (
           <>
             <Link
+              to="/admin/reports"
+              className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs transition hover:border-slate-300"
+            >
+              <div className="text-sm font-semibold text-slate-900">Reports &amp; Analytics</div>
+              <p className="mt-1 text-xs text-slate-600">
+                Inspect monthly SLA compliance, approved payouts, loss breakdowns, and settlement speed.
+              </p>
+            </Link>
+
+            <Link
               to="/admin/approval-rules"
               className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs transition hover:border-slate-300"
             >

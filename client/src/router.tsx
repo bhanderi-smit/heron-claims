@@ -10,6 +10,7 @@ import { ClaimsListPage } from './pages/ClaimsListPage';
 import { LoginPage } from './pages/LoginPage';
 import { OrgSettingsPage } from './pages/OrgSettingsPage';
 import { PoliciesPage } from './pages/PoliciesPage';
+import { ReportsPage } from './pages/ReportsPage';
 import { UsersPage } from './pages/UsersPage';
 import { WebhooksPage } from './pages/WebhooksPage';
 
@@ -41,6 +42,14 @@ export const router = createBrowserRouter([
       {
         path: 'claims/:id',
         element: <ClaimDetailPage />,
+      },
+      {
+        path: 'admin/reports',
+        element: (
+          <RequireRole roles={['ADMIN']}>
+            <ReportsPage />
+          </RequireRole>
+        ),
       },
       {
         path: 'admin/approval-rules',

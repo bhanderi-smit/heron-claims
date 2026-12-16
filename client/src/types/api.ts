@@ -378,3 +378,87 @@ export interface PaginatedAuditLogsResponse {
   nextCursor: string | null;
   hasMore: boolean;
 }
+
+export interface ReportByStateItem {
+  status: ClaimStatus;
+  count: number;
+}
+
+export interface ReportByTypeOfLossItem {
+  typeOfLoss: TypeOfLoss;
+  count: number;
+}
+
+export interface ReportAcknowledgementSlaMonth {
+  month: string;
+  totalReceived: number;
+  metSlaCount: number;
+  missedSlaCount: number;
+  evaluatedCount: number;
+  pendingWithinSlaCount: number;
+  slaCompliancePct: number | null;
+}
+
+export interface ReportFinancialsMonth {
+  month: string;
+  approvedClaimsCount: number;
+  totalPaid: string;
+  totalStillPayable: string;
+}
+
+export interface ReportSummaryDto {
+  range: {
+    from: string;
+    to: string;
+    timezone: string;
+    currency: string;
+    fromStartUtc: string;
+    toEndUtc: string;
+  };
+  totals: {
+    totalClaimsReceived: number;
+    unclassifiedLossCount: number;
+    slaMetCount: number;
+    slaMissedCount: number;
+    slaEvaluatedCount: number;
+    slaPendingWithinSlaCount: number;
+    slaCompliancePct: number | null;
+    approvedClaimsCount: number;
+    totalPaid: string;
+    totalStillPayable: string;
+    settledClaimsCount: number;
+    averageDaysToSettle: number | null;
+  };
+  byState: ReportByStateItem[];
+  byTypeOfLoss: ReportByTypeOfLossItem[];
+  acknowledgementSlaByMonth: ReportAcknowledgementSlaMonth[];
+  financialsByMonth: ReportFinancialsMonth[];
+  averageDaysToSettle: number | null;
+  settledClaimsCount: number;
+}
+
+export type ExportJobStatus = 'QUEUED' | 'PROCESSING' | 'READY' | 'FAILED';
+
+export interface ExportJobDto {
+  id: string;
+  organisationId: string;
+  requestedByUserId: string;
+  filters: Record<string, unknown>;
+  status: ExportJobStatus;
+  rowCount: number | null;
+  downloadUrl: string | null;
+  errorMessage: string | null;
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export interface ExportReadyEvent {
+  exportJobId: string;
+  organisationId: string;
+  requestedByUserId: string;
+  status: 'READY' | 'FAILED';
+  rowCount: number | null;
+  downloadUrl: string | null;
+  errorMessage: string | null;
+  completedAt: string;
+}

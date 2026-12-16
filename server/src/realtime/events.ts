@@ -53,6 +53,17 @@ export interface ClaimPresenceEventPayload {
   viewers: ClaimActiveViewerDto[];
 }
 
+export interface ExportReadyEventPayload {
+  exportJobId: string;
+  organisationId: string;
+  requestedByUserId: string;
+  status: 'READY' | 'FAILED';
+  rowCount: number | null;
+  downloadUrl: string | null;
+  errorMessage: string | null;
+  completedAt: string;
+}
+
 export type ClaimRealtimeEventName =
   | 'claim:created'
   | 'claim:updated'
@@ -221,5 +232,17 @@ export function emitClaimPresenceUpdated(claimId: string, viewers: ClaimActiveVi
     emitter.to(claimRoom(claimId)).emit('claim:presence_updated', payload);
   } catch (err) {
     console.error(`[realtime] Failed to emit claim:presence_updated for ${claimId}:`, err);
+  }
+}
+
+/**
+ * Emits `export:ready` strictly to the requesting user's private room `user:{userId}`.
+ */
+export function emitExportReady(payload: ExportReadyEventPayload): void {
+  try {
+    const emitter = getEmitter();
+    emitter.to(userRoom(payload.requestedByUserId)).emit('export:ready', payload);
+  } catch (err) {
+    console.error(`[realtime] Failed to emit export:ready for ${payload.exportJobId}:`, err);
   }
 }

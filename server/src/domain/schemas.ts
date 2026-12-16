@@ -931,3 +931,57 @@ export const listAuditLogsQuerySchema = z
       });
     }
   });
+
+// -----------------------------------------------------------------------------
+// M7.2 Request Schemas (Admin Reports & Async 200k CSV Exports)
+// -----------------------------------------------------------------------------
+
+export const reportSummaryQuerySchema = z
+  .object({
+    from: optionalIsoDateQuery,
+    to: optionalIsoDateQuery,
+  })
+  .superRefine((data, ctx) => {
+    if (data.from && data.to && data.from > data.to) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['from'],
+        message: 'from date must be on or before to date',
+      });
+    }
+  });
+
+export const createClaimExportSchema = z
+  .object({
+    status: claimStatusSchema.optional(),
+    approverId: uuidV7Schema.optional(),
+    typeOfLoss: typeOfLossSchema.optional(),
+    policyId: uuidV7Schema.optional(),
+    extractionStatus: extractionStatusSchema.optional(),
+    receivedFrom: optionalIsoDateQuery,
+    receivedTo: optionalIsoDateQuery,
+    overdueOnly: z
+      .union([z.boolean(), z.enum(['true', 'false'])])
+      .optional()
+      .transform((v) => {
+        if (v === undefined) return undefined;
+        return typeof v === 'boolean' ? v : v === 'true';
+      }),
+    q: z
+      .string()
+      .trim()
+      .max(200)
+      .optional()
+      .transform((v) => (v && v.length > 0 ? v : undefined)),
+  })
+  .superRefine((data, ctx) => {
+    if (data.receivedFrom && data.receivedTo && data.receivedFrom > data.receivedTo) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['receivedFrom'],
+        message: 'receivedFrom must be on or before receivedTo',
+      });
+    }
+  });
+
+export type ClaimExportFilters = z.infer<typeof createClaimExportSchema>;

@@ -7,6 +7,7 @@ import { closeQueues, registerOverdueScanRepeatableJob } from '../infra/queues.j
 import { closeRedisClient, getRedisClient } from '../infra/redis.js';
 import { closeS3Client, getS3Client } from '../infra/s3.js';
 import { closeRealtimeEmitter } from '../realtime/events.js';
+import { createCsvExportWorker } from './csvExportWorker.js';
 import { createEmailNotificationWorker } from './emailNotificationWorker.js';
 import { createOverdueDeadlineWorker } from './overdueDeadlineWorker.js';
 import { createPdfExtractionWorker } from './pdfExtractionWorker.js';
@@ -23,6 +24,7 @@ const pdfExtractionWorker = createPdfExtractionWorker(env.INSTANCE_ID);
 const emailNotificationWorker = createEmailNotificationWorker(env.INSTANCE_ID);
 const overdueDeadlineWorker = createOverdueDeadlineWorker(env.INSTANCE_ID);
 const webhookDeliveryWorker = createWebhookDeliveryWorker(env.INSTANCE_ID);
+const csvExportWorker = createCsvExportWorker(env.INSTANCE_ID);
 
 void registerOverdueScanRepeatableJob()
   .then(() => {
@@ -69,7 +71,7 @@ const healthServer = http.createServer((req, res) => {
 
 healthServer.listen(env.WORKER_HEALTH_PORT, '0.0.0.0', () => {
   console.log(
-    `[${env.INSTANCE_ID}] Worker health server listening on port ${env.WORKER_HEALTH_PORT} (pdf-extraction, email-notification, webhook-delivery, overdue-deadline-scan active)`,
+    `[${env.INSTANCE_ID}] Worker health server listening on port ${env.WORKER_HEALTH_PORT} (pdf-extraction, email-notification, webhook-delivery, csv-export, overdue-deadline-scan active)`,
   );
 });
 
@@ -89,6 +91,7 @@ async function shutdown(signal: string): Promise<void> {
     emailNotificationWorker.close(),
     overdueDeadlineWorker.close(),
     webhookDeliveryWorker.close(),
+    csvExportWorker.close(),
     closeQueues(),
     closeMailer(),
     closeRealtimeEmitter(),

@@ -2,9 +2,11 @@ import { Readable } from 'node:stream';
 import {
   DeleteObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
+import { Upload } from '@aws-sdk/lib-storage';
 import { getEnv } from '../config/env.js';
 
 let s3Client: S3Client | null = null;
@@ -54,6 +56,59 @@ export function buildClaimPdfS3Key(
 ): string {
   const safeName = sanitizePdfFilename(filename);
   return `claims/${organisationId}/${claimId}/${safeName}`.slice(0, 512);
+}
+
+export function buildExportCsvS3Key(organisationId: string, exportJobId: string): string {
+  return `exports/${organisationId}/${exportJobId}.csv`.slice(0, 512);
+}
+
+export async function headObjectExists(key: string): Promise<boolean> {
+  const env = getEnv();
+  const s3 = getS3Client();
+  try {
+    await s3.send(
+      new HeadObjectCommand({
+        Bucket: env.S3_BUCKET,
+        Key: key,
+      }),
+    );
+    return true;
+  } catch (err: unknown) {
+    const metaStatus =
+      typeof err === 'object' && err !== null && '$metadata' in err
+        ? (err as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode
+        : undefined;
+    const errName =
+      typeof err === 'object' && err !== null && 'name' in err
+        ? String((err as { name?: unknown }).name)
+        : undefined;
+    if (metaStatus === 404 || errName === 'NotFound' || errName === 'NoSuchKey') {
+      return false;
+    }
+    throw err;
+  }
+}
+
+export async function uploadStreamToS3(
+  key: string,
+  bodyStream: Readable,
+  contentType: string,
+): Promise<void> {
+  const env = getEnv();
+  const s3 = getS3Client();
+  const upload = new Upload({
+    client: s3,
+    params: {
+      Bucket: env.S3_BUCKET,
+      Key: key,
+      Body: bodyStream,
+      ContentType: contentType,
+    },
+    partSize: 5 * 1024 * 1024, // 5 MiB S3 minimum multipart chunk
+    queueSize: 2, // bounded concurrency for low constant memory
+    leavePartsOnError: false,
+  });
+  await upload.done();
 }
 
 export async function putObjectBuffer(

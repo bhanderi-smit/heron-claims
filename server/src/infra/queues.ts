@@ -4,6 +4,7 @@ import { getBullMqConnectionOptions } from './redis.js';
 export const PDF_EXTRACTION_QUEUE = 'pdf-extraction';
 export const EMAIL_NOTIFICATION_QUEUE = 'email-notification';
 export const WEBHOOK_DELIVERY_QUEUE = 'webhook-delivery';
+export const CSV_EXPORT_QUEUE = 'csv-export';
 export const OVERDUE_DEADLINE_SCAN_QUEUE = 'overdue-deadline-scan';
 export const OVERDUE_SCAN_SCHEDULER_ID = 'overdue-deadline-scan-every-minute';
 
@@ -60,9 +61,16 @@ export interface WebhookDeliveryJobData {
   eventType: string;
 }
 
+export interface CsvExportJobData {
+  exportJobId: string;
+  organisationId: string;
+  requestedByUserId: string;
+}
+
 let pdfExtractionQueue: Queue<PdfExtractionJobData> | null = null;
 let emailNotificationQueue: Queue<EmailNotificationJobData> | null = null;
 let webhookDeliveryQueue: Queue<WebhookDeliveryJobData> | null = null;
+let csvExportQueue: Queue<CsvExportJobData> | null = null;
 let overdueDeadlineScanQueue: Queue<OverdueScanJobData> | null = null;
 
 export function getPdfExtractionQueue(): Queue<PdfExtractionJobData> {
@@ -136,6 +144,24 @@ export function getWebhookDeliveryQueue(): Queue<WebhookDeliveryJobData> {
   return webhookDeliveryQueue;
 }
 
+export function getCsvExportQueue(): Queue<CsvExportJobData> {
+  if (!csvExportQueue) {
+    csvExportQueue = new Queue<CsvExportJobData>(CSV_EXPORT_QUEUE, {
+      connection: getBullMqConnectionOptions(),
+      defaultJobOptions: {
+        attempts: 2,
+        backoff: {
+          type: 'exponential',
+          delay: 3000,
+        },
+        removeOnComplete: 500,
+        removeOnFail: 500,
+      },
+    });
+  }
+  return csvExportQueue;
+}
+
 export async function enqueuePdfExtractionJob(data: PdfExtractionJobData): Promise<string> {
   const queue = getPdfExtractionQueue();
   const job = await queue.add('extract-claim-pdf', data, {
@@ -161,6 +187,14 @@ export async function enqueueWebhookDeliveryJob(
     jobId: `wh-delivery-${data.deliveryId}`,
   });
   return job.id ?? data.deliveryId;
+}
+
+export async function enqueueCsvExportJob(data: CsvExportJobData): Promise<string> {
+  const queue = getCsvExportQueue();
+  const job = await queue.add('export-claims-csv', data, {
+    jobId: `csv-export-${data.exportJobId}`,
+  });
+  return job.id ?? data.exportJobId;
 }
 
 export async function registerOverdueScanRepeatableJob(): Promise<void> {
@@ -200,6 +234,11 @@ export async function closeQueues(): Promise<void> {
   if (webhookDeliveryQueue) {
     const current = webhookDeliveryQueue;
     webhookDeliveryQueue = null;
+    closers.push(current.close());
+  }
+  if (csvExportQueue) {
+    const current = csvExportQueue;
+    csvExportQueue = null;
     closers.push(current.close());
   }
   if (overdueDeadlineScanQueue) {

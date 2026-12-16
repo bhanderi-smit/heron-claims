@@ -1,6 +1,6 @@
 # Heron Claims — Project Progress & Milestone Roadmap (M0–M7)
 
-> **Current Phase**: `M6 (M6.1 + M6.2) — Approved by User; Ready for M7.1 + M7.2`
+> **Current Phase**: `M7.1 + M7.2 — Approved by User; Ready for M7.3`
 > **Authoritative Inputs**: `docs/ASSIGNMENT.md`, `samples/`, `docs/ARCHITECTURE.md`, `docs/DECISIONS.md`, `docs/REQUIREMENTS_TRACEABILITY.md`
 > **Rule**: M0 is approved (`2026-12-16`). Every post-M0 feature (`M1.1`–`M7.3`, or approved milestone pair) MUST still stop at Step 4 for Implementation Plan & Dependency Approval before coding.
 
@@ -321,31 +321,42 @@ This roadmap is derived directly from `docs/ASSIGNMENT.md` (16 mandatory require
 ### M7: Reports, 200k CSV Export, Standard & 200k Bulk Seeders, Full QA & README
 
 #### `M7.1` — Standard Seed & 200,000-Claim Bulk Seed CLIs
-- **Status**: `[ ]` Not Started
+- **Status**: `[x]` Approved by User (`2026-12-16`)
 - **Dependencies**: `M6.2`
 - **Scope**:
-  - `server/src/cli/seed.ts` (`dist/cli/seed.js`): idempotently seeds 2 organisations (`Heron Home UK`, `Merlin Property Insurance`), `>=1` user of every role (`HANDLER`, `ADJUSTER`, `ADMIN`) per org, policies (`HH-`/`CT-`/`LL-`), approval rules, and claims across all 7 states backed by `samples/sample-{1,2,3}.pdf` uploaded to S3.
-  - `server/src/cli/seed-large.ts` (`dist/cli/seed-large.js`): uploads/reuses 3 shared sample PDFs (`seed/shared/sample-{1,2,3}.pdf`) in S3 and bulk-inserts **200,000 claims** into Org 1 (`Heron Home UK`) via 2,000-row batched `INSERT`s across all 7 states with multi-month `received_at`, `acknowledged_at`, `approved_at`, and `settled_at` timestamps (plus supporting `claim_approvals` / `payments` / `claim_decider_history` rows) so monthly SLA, financials, and settlement reports have realistic multi-month cohorts.
+  - `server/src/cli/seed.ts` (`dist/cli/seed.js`) + `seedShared.ts`: idempotently seeds 2 organisations (`Heron Home UK`, `Merlin Property Insurance`), `>=1` user of every role (`HANDLER`, `ADJUSTER`, `ADMIN`) per org (including `adjuster2@heronhome.test` for dual-approval demos), policies (`HH-`/`CT-`/`LL-`), ordered approval rules, and claims across all 7 states backed by real `samples/sample-{1,2,3}.pdf` uploaded to S3 (with `./samples:/app/samples:ro` mounted read-only on `api-1`/`api-2`).
+  - `server/src/cli/seed-large.ts` (`dist/cli/seed-large.js`): uploads/reuses 3 shared sample PDFs (`seed/shared/sample-{1,2,3}.pdf`) in S3 and bulk-inserts **200,000 claims** into Org 1 (`Heron Home UK`) via 100 batched 2,000-row multi-row `INSERT` transactions across all 7 states with multi-month `received_at`, `acknowledged_at`, `acknowledgement_deadline_at`, `approved_at`, and `settled_at` timestamps (plus supporting `claim_approver_assignments`, `claim_approvals`, `payments`, and `claim_decider_history` rows) + `ANALYZE TABLE`, leaving Org 2 isolated.
 - **Measurable Acceptance Criteria**:
   1. `docker compose exec -T api-1 node dist/cli/seed.js` succeeds idempotently (running twice produces no duplicate errors).
   2. `docker compose exec -T api-1 node dist/cli/seed-large.js` inserts 200,000 claims into Org 1 in **`< 600s`**.
   3. Org 2 (`Merlin Property Insurance`) claim count remains isolated from Org 1's 200k seed.
-- **Automated Verification**: Timed CLI run inside Docker + SQL `COUNT(*)` verification per org & status.
-- **Evidence Log**: _Pending M7.1 execution._
+- **Automated Verification**: Timed CLI run inside Docker + SQL `COUNT(*)` verification per org & status + shared S3 PDF download check.
+- **Evidence Log (`2026-12-16`)**:
+  - `docker compose exec -T api-1 node dist/cli/seed.js` (×2): exited `0` idempotently (`Created 0 orgs, 0 users, 0 policies, 0 rules, 0 claims` on repeat runs; verified in `m7-reports-and-exports.test.ts`).
+  - `docker compose exec -T api-1 node dist/cli/seed-large.js`: uploaded/reused `seed/shared/sample-{1,2,3}.pdf` and inserted **200,000** Org-1 claims + supporting child rows + `ANALYZE TABLE` in **`44.95s`** (`< 600s` SLA); second run idempotently skipped (`Org 1 already has 200,000 bulk claims; skipping.`).
+  - Verified Org 1 (`heron-home-uk`) = `200,020` claims vs Org 2 (`merlin-property-insurance`) = `3` claims; `GET /api/v1/claims/:id/document` on `CLM-BULK-0000015` returned `HTTP 200` (`897` bytes, valid `%PDF-`).
 
 #### `M7.2` — Admin Reports (Date-Range Cohorts) & Async 200k S3 CSV Export
-- **Status**: `[ ]` Not Started
+- **Status**: `[x]` Approved by User (`2026-12-16`)
 - **Dependencies**: `M7.1`
 - **Scope**:
-  - `GET /api/v1/reports/summary?from=&to=` (`ADMIN` only): `byState`, `byTypeOfLoss`, `acknowledgementSlaByMonth`, `financialsByMonth`, `averageDaysToSettle` using exact org-local date bounds, UTC conversion, and covering indexes.
-  - `POST /api/v1/claims/exports` (`202 { exportJob }`), BullMQ `csv-export` worker streaming 2,000-row keyset chunks (`(received_at, id)`) directly to S3 via `@aws-sdk/lib-storage` `Upload` and emitting `export:ready`, `GET /api/v1/exports/:id`, `GET /api/v1/exports/:id/download` (API-proxied stream; Handler export omits DOB; Adjuster export enforces Adjuster scope).
-  - React Admin Reports dashboard (date range picker + tables/charts) + Claim List "Export CSV" button with live `export:ready` download link.
+  - `GET /api/v1/reports/summary?from=&to=` (`ADMIN` only): `byState`, `byTypeOfLoss`, `acknowledgementSlaByMonth`, `financialsByMonth`, `averageDaysToSettle` using DST-safe Node org-timezone UTC month buckets (`server/src/domain/reports.ts`, zero MySQL named-zone `CONVERT_TZ`), exact `BigInt` minor-unit sums, and covering indexes.
+  - `POST /api/v1/claims/exports` (`202 { exportJob }`), BullMQ `csv-export` worker (`server/src/worker/csvExportWorker.ts`) streaming 2,000-row keyset chunks (`(received_at DESC, id DESC)`) directly to S3 via `@aws-sdk/lib-storage` `Upload` and emitting `export:ready` to `user:{userId}`, `GET /api/v1/exports/:id`, `GET /api/v1/exports/:id/download` (API-proxied stream with `X-Accel-Buffering: no`; Handler export omits `policyholder_dob`; Adjuster export enforces Adjuster scope via shared `buildClaimFilterWhere`).
+  - Index-native `sortBy=amountClaimed` optimization in `server/src/api/routes/claims.ts` eliminating 200k filesort (`637ms` -> `12.18ms`).
+  - React Admin Reports dashboard (`/admin/reports`, linked in `Admin ▾` dropdown, mobile drawer & Overview) + Claim List "Export CSV" button with live Socket.IO `export:ready` + fallback poll and authenticated blob download.
 - **Measurable Acceptance Criteria**:
   1. Report metrics match exact SQL/minor-unit expectations across timezone/month boundaries and exclude `pendingWithinSlaCount` from SLA denominator while counting overdue unacknowledged claims as missed.
-  2. On 200k claims: claim list filter/sort `p95 < 500ms`, report summary `p95 < 1500ms`, async 200k CSV export finishes in `< 60s` and downloads cleanly with `200,000` data rows.
+  2. On 200k claims: claim list filter/sort `p95 < 500ms`, report summary `p95 < 1500ms`, async 200k CSV export finishes in `< 60s` and downloads cleanly with `200,000+` single-line data rows.
   3. Handler CSV export contains zero `policyholder_dob` values; Adjuster CSV export contains only Adjuster-visible claims.
-- **Automated Verification**: Integration report accuracy tests + 200k performance benchmark (`EXPLAIN` + `p95` + export timing) + Antigravity Browser check.
-- **Evidence Log**: _Pending M7.2 execution._
+- **Automated Verification**: Vitest unit (`tests/unit/m7-reports-and-csv.test.ts`), real Docker integration (`tests/integration/m7-reports-and-exports.test.ts`), and live 200k benchmark (`node dist/cli/benchmark-200k.js`).
+- **Evidence Log (`2026-12-16`)**:
+  - `docker compose --profile test run --rm --build test-runner`: **19 test files, 90/90 tests passed** in `5.92s` (including M7 unit + real integration tests verifying DST month bucketing, SLA denominator/pending exclusion, minor-unit financials, `averageDaysToSettle`, live worker streaming CSV export + Socket.IO `export:ready`, Handler DOB omission, Adjuster visibility scoping, cross-org `404`, same-org non-Admin `403`, and `GET /api/v1/claims/count`).
+  - `docker compose exec -T api-1 node dist/cli/benchmark-200k.js` at 200,020 Org-1 claims:
+    - MySQL `EXPLAIN`: zero `type = ALL` scans; covering indexes (`Using index`) confirmed on `idx_claims_org_report_ack`, `idx_claims_org_report_approved`, `idx_claims_org_report_settle`.
+    - Claim list latency: 20-page keyset cursor **`p95 = 8.43ms`**, filtered/sorted combos **`p95 = 12.18ms`**, Adjuster scoped list **`p95 = 10.29ms`** (all `< 500ms`).
+    - Admin report summary (10 warm requests, `2026-01-01..2026-12-31`): **`p95 = 562.87ms`** (`< 1500ms`).
+    - Async 200k S3 streaming CSV exports (`worker-1` RAM `76.76 MiB`): Admin **`4.10s`** (`200,020` rows / `200,021` lines, DOB included), Handler **`3.81s`** (`200,020` rows / `200,021` lines, `policyholder_dob` absent), Adjuster **`2.81s`** (`98,011` scoped rows / `98,012` lines, DOB included) — all `< 60s`.
+  - Live Nginx verified `200 text/html` on `/admin/reports` & `/claims`; `git status --short docs/ASSIGNMENT.md samples/` clean.
 
 #### `M7.3` — Clean Ubuntu 24.04 Fresh-Clone Verification, Full QA Sweep & Final `README.md`
 - **Status**: `[ ]` Not Started
