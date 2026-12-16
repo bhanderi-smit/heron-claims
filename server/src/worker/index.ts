@@ -1,0 +1,78 @@
+import http from 'node:http';
+import { Queue } from 'bullmq';
+import { getEnv } from '../config/env.js';
+import { closeDbPool, getDbPool } from '../infra/db.js';
+import { checkReadiness } from '../infra/health.js';
+import { closeRedisClient, getBullMqConnectionOptions, getRedisClient } from '../infra/redis.js';
+import { closeS3Client, getS3Client } from '../infra/s3.js';
+
+const env = getEnv();
+
+// Initialize backing clients and BullMQ queue connection handle (consumers registered in M3–M7)
+getDbPool();
+getRedisClient();
+getS3Client();
+
+const heartbeatQueue = new Queue('system-health', {
+  connection: getBullMqConnectionOptions(),
+});
+
+const healthServer = http.createServer((req, res) => {
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('X-Instance-Id', env.INSTANCE_ID);
+
+  if (req.method === 'GET' && req.url === '/health/live') {
+    res.statusCode = 200;
+    res.end(JSON.stringify({ status: 'ok', instanceId: env.INSTANCE_ID }));
+    return;
+  }
+
+  if (req.method === 'GET' && req.url === '/health/ready') {
+    void checkReadiness()
+      .then((result) => {
+        res.statusCode = result.ready ? 200 : 503;
+        res.end(JSON.stringify(result.body));
+      })
+      .catch(() => {
+        res.statusCode = 503;
+        res.end(
+          JSON.stringify({
+            status: 'not_ready',
+            instanceId: env.INSTANCE_ID,
+            checks: { mysql: 'error', redis: 'error', s3: 'error' },
+          }),
+        );
+      });
+    return;
+  }
+
+  res.statusCode = 404;
+  res.end(JSON.stringify({ error: { code: 'NOT_FOUND', message: 'Not found' } }));
+});
+
+healthServer.listen(env.WORKER_HEALTH_PORT, '0.0.0.0', () => {
+  console.log(`[${env.INSTANCE_ID}] Worker health server listening on port ${env.WORKER_HEALTH_PORT}`);
+});
+
+let shuttingDown = false;
+
+async function shutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[${env.INSTANCE_ID}] Received ${signal}; shutting down worker...`);
+
+  await new Promise<void>((resolve) => {
+    healthServer.close(() => resolve());
+  });
+
+  await Promise.allSettled([heartbeatQueue.close(), closeDbPool(), closeRedisClient()]);
+  closeS3Client();
+  process.exit(0);
+}
+
+process.on('SIGTERM', () => {
+  void shutdown('SIGTERM');
+});
+process.on('SIGINT', () => {
+  void shutdown('SIGINT');
+});

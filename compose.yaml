@@ -1,0 +1,254 @@
+x-server-env: &server-env
+  NODE_ENV: production
+  PORT: "3000"
+  MYSQL_HOST: ${MYSQL_HOST:-mysql}
+  MYSQL_PORT: ${MYSQL_PORT:-3306}
+  MYSQL_DATABASE: ${MYSQL_DATABASE:-heron_claims}
+  MYSQL_USER: ${MYSQL_USER:-heron}
+  MYSQL_PASSWORD: ${MYSQL_PASSWORD:-heron_dev_password}
+  DB_POOL_LIMIT: ${DB_POOL_LIMIT:-12}
+  REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+  S3_ENDPOINT: ${S3_ENDPOINT:-http://s3:8333}
+  S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
+  S3_REGION: ${S3_REGION:-eu-west-2}
+  S3_BUCKET: ${S3_BUCKET:-heron-claims}
+  S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-heron-local-access-key}
+  S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-heron-local-secret-key}
+  SMTP_HOST: ${SMTP_HOST:-mailpit}
+  SMTP_PORT: ${SMTP_PORT:-1025}
+  SMTP_SECURE: ${SMTP_SECURE:-false}
+  SMTP_USER: ${SMTP_USER:-}
+  SMTP_PASS: ${SMTP_PASS:-}
+  SMTP_FROM: ${SMTP_FROM:-claims@heron-claims.local}
+  JWT_SECRET: ${JWT_SECRET:-heron-claims-local-dev-jwt-secret-change-in-prod-32chars}
+  JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-8h}
+  CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+  PUBLIC_API_RATE_LIMIT_PER_MIN: ${PUBLIC_API_RATE_LIMIT_PER_MIN:-120}
+  WEBHOOK_ALLOW_PRIVATE_NETWORKS: ${WEBHOOK_ALLOW_PRIVATE_NETWORKS:-false}
+
+services:
+  mysql:
+    image: mysql:8.4
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-time-zone=+00:00
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-heron_claims}
+      MYSQL_USER: ${MYSQL_USER:-heron}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-heron_dev_password}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-heron_root_password}
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u$$MYSQL_USER -p$$MYSQL_PASSWORD --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+    restart: unless-stopped
+
+  redis:
+    image: redis:8-alpine
+    command: ["redis-server", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  s3:
+    image: chrislusf/seaweedfs:4.58
+    command:
+      - server
+      - -dir=/data
+      - -filer
+      - -s3
+      - -s3.config=/etc/seaweedfs/s3.json
+      - -ip=s3
+      - -ip.bind=0.0.0.0
+      - -master.volumeSizeLimitMB=1024
+    volumes:
+      - seaweedfs_data:/data
+      - ./infra/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:9333/cluster/status && nc -z 127.0.0.1 8333"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+  s3-init:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+      target: production
+    command: ["node", "dist/cli/s3-init.js"]
+    environment:
+      <<: *server-env
+      INSTANCE_ID: s3-init
+    depends_on:
+      s3:
+        condition: service_healthy
+    restart: "no"
+
+  mailpit:
+    image: axllent/mailpit:v1.35.1
+    ports:
+      - "${MAILPIT_UI_PORT:-8025}:8025"
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  migrate:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+      target: production
+    command: ["node", "dist/cli/migrate.js"]
+    environment:
+      <<: *server-env
+      INSTANCE_ID: migrate
+    depends_on:
+      mysql:
+        condition: service_healthy
+    restart: "no"
+
+  api-1:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+      target: production
+    command: ["node", "dist/api/index.js"]
+    environment:
+      <<: *server-env
+      INSTANCE_ID: api-1
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      s3-init:
+        condition: service_completed_successfully
+      mailpit:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  api-2:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+      target: production
+    command: ["node", "dist/api/index.js"]
+    environment:
+      <<: *server-env
+      INSTANCE_ID: api-2
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      s3-init:
+        condition: service_completed_successfully
+      mailpit:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+      target: production
+    command: ["node", "dist/worker/index.js"]
+    environment:
+      <<: *server-env
+      INSTANCE_ID: worker-1
+      WORKER_HEALTH_PORT: "3001"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      s3-init:
+        condition: service_completed_successfully
+      mailpit:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/health/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  nginx:
+    build:
+      context: .
+      dockerfile: infra/nginx/Dockerfile
+    ports:
+      - "${NGINX_PORT:-8080}:80"
+    depends_on:
+      api-1:
+        condition: service_healthy
+      api-2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/health/live > /dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+  test-runner:
+    profiles: ["test"]
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+      target: test
+    command: ["npx", "vitest", "run"]
+    environment:
+      <<: *server-env
+      NODE_ENV: test
+      INSTANCE_ID: test-runner
+      NGINX_BASE_URL: http://nginx
+      API_1_URL: http://api-1:3000
+      API_2_URL: http://api-2:3000
+      MAILPIT_API_URL: http://mailpit:8025
+    volumes:
+      - ./samples:/app/samples:ro
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      nginx:
+        condition: service_healthy
+    restart: "no"
+
+volumes:
+  mysql_data:
+  seaweedfs_data:

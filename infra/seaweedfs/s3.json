@@ -1,0 +1,20 @@
+{
+  "identities": [
+    {
+      "name": "heron",
+      "credentials": [
+        {
+          "accessKey": "heron-local-access-key",
+          "secretKey": "heron-local-secret-key"
+        }
+      ],
+      "actions": [
+        "Admin",
+        "Read",
+        "Write",
+        "List",
+        "Tagging"
+      ]
+    }
+  ]
+}
