@@ -3,6 +3,7 @@ export * from './claimDto.js';
 export * from './claimReference.js';
 export * from './claimVisibility.js';
 export * from './cursor.js';
+export * from './deadlines.js';
 export * from './enums.js';
 export * from './money.js';
 export * from './pdfExtractor.js';

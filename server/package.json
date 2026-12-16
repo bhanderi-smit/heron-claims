@@ -27,6 +27,7 @@
     "knex": "^3.1.0",
     "multer": "^2.0.0",
     "mysql2": "^3.11.0",
+    "nodemailer": "^10.6.7",
     "pdfjs-dist": "^5.2.133",
     "zod": "^3.24.0"
   },
@@ -37,6 +38,7 @@
     "@types/jsonwebtoken": "^9.0.9",
     "@types/multer": "^2.0.0",
     "@types/node": "^22.10.0",
+    "@types/nodemailer": "^8.0.2",
     "@types/supertest": "^6.0.3",
     "supertest": "^7.1.0",
     "typescript": "^5.8.0",

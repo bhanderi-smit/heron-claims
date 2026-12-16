@@ -18,6 +18,7 @@ import {
 } from '../../domain/claimDto.js';
 import { generateClaimReference } from '../../domain/claimReference.js';
 import { buildClaimVisibilityWhere, type ClaimVisibilityActor } from '../../domain/claimVisibility.js';
+import { calculateAcknowledgementDeadline } from '../../domain/deadlines.js';
 import type { CoverType, DecisionType, UserRole } from '../../domain/enums.js';
 import { calculateAmountPayable, fromMinorUnits, toMinorUnits } from '../../domain/money.js';
 import {
@@ -33,7 +34,11 @@ import {
 } from '../../domain/schemas.js';
 import { generateUuidV7 } from '../../domain/uuid.js';
 import { getDbPool } from '../../infra/db.js';
-import { enqueuePdfExtractionJob } from '../../infra/queues.js';
+import {
+  enqueueEmailNotificationJob,
+  enqueuePdfExtractionJob,
+  type EmailNotificationJobData,
+} from '../../infra/queues.js';
 import {
   buildClaimPdfS3Key,
   deleteObjectQuietly,
@@ -63,6 +68,7 @@ interface CountRow extends RowDataPacket {
 
 interface OrgTimezoneRow extends RowDataPacket {
   timezone: string;
+  acknowledgement_business_days?: number;
 }
 
 interface PolicyForWorkflowRow extends RowDataPacket {
@@ -126,7 +132,14 @@ const CLAIM_BASE_JOINS = `
 `;
 
 const EDITABLE_STATUSES = new Set(['REPORTED', 'INFORMATION_REQUESTED']);
-const TEMP_ACK_DEADLINE_DAYS = 5; // Replaced by E6 org-timezone business-day calculator in M4.3
+
+async function enqueueEmailSafely(data: EmailNotificationJobData): Promise<void> {
+  try {
+    await enqueueEmailNotificationJob(data);
+  } catch (err) {
+    console.error(`[email-notification] Failed to enqueue ${data.type} for claim ${data.claimId}:`, err);
+  }
+}
 
 function escapeLike(input: string): string {
   return input.replace(/[\\%_]/g, '\\$&');
@@ -438,15 +451,27 @@ export function createClaimsRouter(): Router {
       const safeFilename = sanitizePdfFilename(file.originalname || 'claim.pdf');
       const s3Key = buildClaimPdfS3Key(auth.organisationId, claimId, safeFilename);
       const receivedAt = new Date();
-      // Temporary +5d placeholder until M4.3 implements E6 org-timezone business-day calculator
-      const acknowledgementDeadlineAt = new Date(
-        receivedAt.getTime() + TEMP_ACK_DEADLINE_DAYS * 24 * 60 * 60 * 1000,
+
+      const pool = getDbPool();
+      const [orgRows] = await pool.execute<OrgTimezoneRow[]>(
+        `SELECT timezone, acknowledgement_business_days
+         FROM organisations
+         WHERE id = ?
+         LIMIT 1`,
+        [auth.organisationId],
+      );
+      const orgTimezone = orgRows[0]?.timezone ?? 'Europe/London';
+      const orgBusinessDays = Number(orgRows[0]?.acknowledgement_business_days ?? 5);
+      // E6: Calculate UTC acknowledgement deadline in org.timezone (Mon-Fri, weekend roll -> Mon, 23:59:59.999 local)
+      const acknowledgementDeadlineAt = calculateAcknowledgementDeadline(
+        receivedAt,
+        orgTimezone,
+        orgBusinessDays,
       );
 
       // 1. Upload validated PDF buffer to S3 (SeaweedFS / AWS S3)
       await putObjectBuffer(s3Key, file.buffer, 'application/pdf');
 
-      const pool = getDbPool();
       const conn = await pool.getConnection();
       let inserted = false;
       let claimReference = '';
@@ -1149,6 +1174,25 @@ export function createClaimsRouter(): Router {
         const updatedDetail = await fetchClaimDetailForActor(conn, current.id, auth);
         await conn.commit();
 
+        if (evaluation.outcomeType === 'AUTO_DENY') {
+          await enqueueEmailSafely({
+            type: 'CLAIM_DENIED_OR_INFO_REQUESTED',
+            organisationId: auth.organisationId,
+            claimId: current.id,
+            outcome: 'DENIED',
+            reasonOrComment: evaluation.denyReason ?? 'Automatically denied by approval rule',
+            matchedRuleName: evaluation.matchedRuleNameSnapshot,
+          });
+        } else {
+          await enqueueEmailSafely({
+            type: 'APPROVAL_REQUIRED',
+            organisationId: auth.organisationId,
+            claimId: current.id,
+            assessmentCycle: 1,
+            reason: 'ACKNOWLEDGED',
+          });
+        }
+
         res.status(200).json({ claim: updatedDetail });
       } catch (err) {
         await conn.rollback();
@@ -1574,6 +1618,15 @@ export function createClaimsRouter(): Router {
         const updatedDetail = await fetchClaimDetailForActor(conn, current.id, auth);
         await conn.commit();
 
+        await enqueueEmailSafely({
+          type: 'CLAIM_DENIED_OR_INFO_REQUESTED',
+          organisationId: auth.organisationId,
+          claimId: current.id,
+          outcome: 'DENIED',
+          reasonOrComment: input.reason,
+          actorUserName: auth.fullName,
+        });
+
         res.status(200).json({ claim: updatedDetail });
       } catch (err) {
         await conn.rollback();
@@ -1670,6 +1723,15 @@ export function createClaimsRouter(): Router {
 
         const updatedDetail = await fetchClaimDetailForActor(conn, current.id, auth);
         await conn.commit();
+
+        await enqueueEmailSafely({
+          type: 'CLAIM_DENIED_OR_INFO_REQUESTED',
+          organisationId: auth.organisationId,
+          claimId: current.id,
+          outcome: 'INFORMATION_REQUESTED',
+          reasonOrComment: input.comment,
+          actorUserName: auth.fullName,
+        });
 
         res.status(200).json({ claim: updatedDetail });
       } catch (err) {
@@ -1901,6 +1963,25 @@ export function createClaimsRouter(): Router {
         const updatedDetail = await fetchClaimDetailForActor(conn, current.id, auth);
         await conn.commit();
 
+        if (evaluation.outcomeType === 'AUTO_DENY') {
+          await enqueueEmailSafely({
+            type: 'CLAIM_DENIED_OR_INFO_REQUESTED',
+            organisationId: auth.organisationId,
+            claimId: current.id,
+            outcome: 'DENIED',
+            reasonOrComment: evaluation.denyReason ?? 'Automatically denied by approval rule',
+            matchedRuleName: evaluation.matchedRuleNameSnapshot,
+          });
+        } else {
+          await enqueueEmailSafely({
+            type: 'APPROVAL_REQUIRED',
+            organisationId: auth.organisationId,
+            claimId: current.id,
+            assessmentCycle: nextCycle,
+            reason: 'INFO_RESPONDED',
+          });
+        }
+
         res.status(200).json({ claim: updatedDetail });
       } catch (err) {
         await conn.rollback();
@@ -2058,6 +2139,25 @@ export function createClaimsRouter(): Router {
 
         const updatedDetail = await fetchClaimDetailForActor(conn, current.id, auth);
         await conn.commit();
+
+        const newlyAssigned = input.approverUserIds.filter(
+          (uid) => !previousAssignedIds.includes(uid) && !preservedApproverIds.has(uid),
+        );
+        const fallbackTargets = input.approverUserIds.filter(
+          (uid) => !preservedApproverIds.has(uid),
+        );
+        const targetUserIds = newlyAssigned.length > 0 ? newlyAssigned : fallbackTargets;
+
+        if (targetUserIds.length > 0) {
+          await enqueueEmailSafely({
+            type: 'APPROVAL_REQUIRED',
+            organisationId: auth.organisationId,
+            claimId: current.id,
+            assessmentCycle: cycle,
+            reason: 'REASSIGNED',
+            targetUserIds,
+          });
+        }
 
         res.status(200).json({ claim: updatedDetail });
       } catch (err) {

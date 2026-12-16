@@ -2,6 +2,9 @@ import { Queue } from 'bullmq';
 import { getBullMqConnectionOptions } from './redis.js';
 
 export const PDF_EXTRACTION_QUEUE = 'pdf-extraction';
+export const EMAIL_NOTIFICATION_QUEUE = 'email-notification';
+export const OVERDUE_DEADLINE_SCAN_QUEUE = 'overdue-deadline-scan';
+export const OVERDUE_SCAN_SCHEDULER_ID = 'overdue-deadline-scan-every-minute';
 
 export interface PdfExtractionJobData {
   claimId: string;
@@ -9,7 +12,38 @@ export interface PdfExtractionJobData {
   s3Key: string;
 }
 
+export type EmailNotificationJobData =
+  | {
+      type: 'APPROVAL_REQUIRED';
+      organisationId: string;
+      claimId: string;
+      assessmentCycle: number;
+      reason: 'ACKNOWLEDGED' | 'INFO_RESPONDED' | 'REASSIGNED';
+      targetUserIds?: string[];
+    }
+  | {
+      type: 'CLAIM_DENIED_OR_INFO_REQUESTED';
+      organisationId: string;
+      claimId: string;
+      outcome: 'DENIED' | 'INFORMATION_REQUESTED';
+      reasonOrComment: string;
+      actorUserName?: string | null;
+      matchedRuleName?: string | null;
+    }
+  | {
+      type: 'ACKNOWLEDGEMENT_OVERDUE';
+      organisationId: string;
+      claimId: string;
+    };
+
+export interface OverdueScanJobData {
+  source: 'SCHEDULED' | 'MANUAL';
+  triggeredAt?: string;
+}
+
 let pdfExtractionQueue: Queue<PdfExtractionJobData> | null = null;
+let emailNotificationQueue: Queue<EmailNotificationJobData> | null = null;
+let overdueDeadlineScanQueue: Queue<OverdueScanJobData> | null = null;
 
 export function getPdfExtractionQueue(): Queue<PdfExtractionJobData> {
   if (!pdfExtractionQueue) {
@@ -29,6 +63,42 @@ export function getPdfExtractionQueue(): Queue<PdfExtractionJobData> {
   return pdfExtractionQueue;
 }
 
+export function getEmailNotificationQueue(): Queue<EmailNotificationJobData> {
+  if (!emailNotificationQueue) {
+    emailNotificationQueue = new Queue<EmailNotificationJobData>(EMAIL_NOTIFICATION_QUEUE, {
+      connection: getBullMqConnectionOptions(),
+      defaultJobOptions: {
+        attempts: 5,
+        backoff: {
+          type: 'exponential',
+          delay: 2000,
+        },
+        removeOnComplete: 1000,
+        removeOnFail: 1000,
+      },
+    });
+  }
+  return emailNotificationQueue;
+}
+
+export function getOverdueDeadlineScanQueue(): Queue<OverdueScanJobData> {
+  if (!overdueDeadlineScanQueue) {
+    overdueDeadlineScanQueue = new Queue<OverdueScanJobData>(OVERDUE_DEADLINE_SCAN_QUEUE, {
+      connection: getBullMqConnectionOptions(),
+      defaultJobOptions: {
+        attempts: 3,
+        backoff: {
+          type: 'exponential',
+          delay: 2000,
+        },
+        removeOnComplete: 200,
+        removeOnFail: 200,
+      },
+    });
+  }
+  return overdueDeadlineScanQueue;
+}
+
 export async function enqueuePdfExtractionJob(data: PdfExtractionJobData): Promise<string> {
   const queue = getPdfExtractionQueue();
   const job = await queue.add('extract-claim-pdf', data, {
@@ -37,10 +107,53 @@ export async function enqueuePdfExtractionJob(data: PdfExtractionJobData): Promi
   return job.id ?? data.claimId;
 }
 
+export async function enqueueEmailNotificationJob(
+  data: EmailNotificationJobData,
+): Promise<string> {
+  const queue = getEmailNotificationQueue();
+  const job = await queue.add(data.type.toLowerCase(), data);
+  return job.id ?? '';
+}
+
+export async function registerOverdueScanRepeatableJob(): Promise<void> {
+  const queue = getOverdueDeadlineScanQueue();
+  await queue.upsertJobScheduler(
+    OVERDUE_SCAN_SCHEDULER_ID,
+    { pattern: '* * * * *' },
+    {
+      name: 'scan-overdue-claims',
+      data: { source: 'SCHEDULED' },
+    },
+  );
+}
+
+export async function enqueueImmediateOverdueScan(): Promise<string> {
+  const queue = getOverdueDeadlineScanQueue();
+  const job = await queue.add('scan-overdue-claims', {
+    source: 'MANUAL',
+    triggeredAt: new Date().toISOString(),
+  });
+  return job.id ?? '';
+}
+
 export async function closeQueues(): Promise<void> {
+  const closers: Array<Promise<void>> = [];
+
   if (pdfExtractionQueue) {
     const current = pdfExtractionQueue;
     pdfExtractionQueue = null;
-    await current.close();
+    closers.push(current.close());
   }
+  if (emailNotificationQueue) {
+    const current = emailNotificationQueue;
+    emailNotificationQueue = null;
+    closers.push(current.close());
+  }
+  if (overdueDeadlineScanQueue) {
+    const current = overdueDeadlineScanQueue;
+    overdueDeadlineScanQueue = null;
+    closers.push(current.close());
+  }
+
+  await Promise.allSettled(closers);
 }

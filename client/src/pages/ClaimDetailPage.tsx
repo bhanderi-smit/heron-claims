@@ -15,6 +15,7 @@ import {
   formatConfidenceMeta,
   formatDateTimeInTz,
   formatFileSize,
+  formatSlaStatus,
   TYPE_OF_LOSS_LABELS,
   TYPE_OF_LOSS_OPTIONS,
 } from '../lib/claims';
@@ -272,6 +273,11 @@ export function ClaimDetailPage() {
   const hasNoEmbeddedText = claim.extractedFields?.warnings.includes('NO_EMBEDDED_TEXT') ?? false;
   const activePolicyCard = selectedPolicyPreview ?? claim.policy;
   const policyOptions = policySearchQuery.data?.data ?? [];
+  const slaStatus = formatSlaStatus(
+    claim.status,
+    claim.acknowledgementDeadlineAt,
+    claim.acknowledgedAt,
+  );
 
   return (
     <div className="space-y-6">
@@ -295,11 +301,11 @@ export function ClaimDetailPage() {
             >
               {EXTRACTION_STATUS_LABELS[claim.extractionStatus]}
             </span>
-            {claim.isOverdue && (
-              <span className="inline-flex rounded-full bg-rose-100 px-2.5 py-0.5 text-xs font-bold text-rose-800 uppercase">
-                Acknowledgement Overdue
-              </span>
-            )}
+            <span
+              className={`inline-flex rounded-full border px-2.5 py-0.5 text-xs font-semibold ${slaStatus.className}`}
+            >
+              {slaStatus.label}
+            </span>
             <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-600">
               v{claim.version}
             </span>
@@ -333,6 +339,18 @@ export function ClaimDetailPage() {
           )}
         </div>
       </div>
+
+      {/* Overdue SLA Warning Banner */}
+      {claim.isOverdue && (
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-900"
+        >
+          <strong>Acknowledgement SLA Overdue ({slaStatus.label}):</strong> This claim passed its acknowledgement
+          deadline ({formatDateTimeInTz(claim.acknowledgementDeadlineAt, displayTz)}). Link a policy and acknowledge it
+          promptly.
+        </div>
+      )}
 
       {/* Extraction Status Banners */}
       {(claim.extractionStatus === 'PENDING' || claim.extractionStatus === 'PROCESSING') && (

@@ -196,3 +196,73 @@ export function formatFileSize(bytes: number): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
+
+export interface SlaStatusMeta {
+  label: string;
+  className: string;
+  isOverdue: boolean;
+}
+
+function formatDurationCompact(diffMs: number): string {
+  const absMin = Math.floor(Math.abs(diffMs) / 60_000);
+  if (absMin < 1) return '<1m';
+  const days = Math.floor(absMin / (60 * 24));
+  const hours = Math.floor((absMin % (60 * 24)) / 60);
+  const mins = absMin % 60;
+  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  if (hours > 0) return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  return `${mins}m`;
+}
+
+/**
+ * Formats an intuitive SLA countdown / outcome pill for Claim List and Claim Detail (M4.3).
+ */
+export function formatSlaStatus(
+  status: ClaimStatus,
+  deadlineIso: string,
+  acknowledgedAtIso: string | null,
+  nowMs: number = Date.now(),
+): SlaStatusMeta {
+  const deadlineMs = new Date(deadlineIso).getTime();
+
+  if (status === 'REPORTED') {
+    const diffMs = deadlineMs - nowMs;
+    if (diffMs < 0) {
+      return {
+        label: `Overdue by ${formatDurationCompact(diffMs)}`,
+        className: 'bg-rose-100 text-rose-800 border-rose-200',
+        isOverdue: true,
+      };
+    }
+    const isUrgent = diffMs < 24 * 60 * 60 * 1000;
+    return {
+      label: `Due in ${formatDurationCompact(diffMs)}`,
+      className: isUrgent
+        ? 'bg-amber-100 text-amber-900 border-amber-200'
+        : 'bg-sky-50 text-sky-800 border-sky-200',
+      isOverdue: false,
+    };
+  }
+
+  if (acknowledgedAtIso) {
+    const ackMs = new Date(acknowledgedAtIso).getTime();
+    if (ackMs <= deadlineMs) {
+      return {
+        label: 'Ack. on time',
+        className: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+        isOverdue: false,
+      };
+    }
+    return {
+      label: 'Ack. late',
+      className: 'bg-amber-50 text-amber-800 border-amber-200',
+      isOverdue: false,
+    };
+  }
+
+  return {
+    label: 'Closed',
+    className: 'bg-slate-100 text-slate-600 border-slate-200',
+    isOverdue: false,
+  };
+}

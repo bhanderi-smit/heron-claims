@@ -1,6 +1,6 @@
 # Heron Claims — Project Progress & Milestone Roadmap (M0–M7)
 
-> **Current Phase**: `M4.1 + M4.2 — Approved by User; Ready for M4.3`
+> **Current Phase**: `M4 (M4.1 + M4.2 + M4.3) — Approved by User; Ready for M5.1 + M5.2`
 > **Authoritative Inputs**: `docs/ASSIGNMENT.md`, `samples/`, `docs/ARCHITECTURE.md`, `docs/DECISIONS.md`, `docs/REQUIREMENTS_TRACEABILITY.md`
 > **Rule**: M0 is approved (`2026-12-16`). Every post-M0 feature (`M1.1`–`M7.3`, or approved milestone pair) MUST still stop at Step 4 for Implementation Plan & Dependency Approval before coding.
 
@@ -216,18 +216,20 @@ This roadmap is derived directly from `docs/ASSIGNMENT.md` (16 mandatory require
   - User manual walkthrough completed & approved (`2026-12-16`).
 
 #### `M4.3` — Business-Day Deadlines, 1-Min Overdue Worker & All 3 Email Triggers
-- **Status**: `[ ]` Not Started
+- **Status**: `[x]` Approved by User (`2026-12-16`)
 - **Dependencies**: `M4.2`
 - **Scope**:
-  - `server/src/domain/` business-day deadline calculator (`E6`): evaluates `received_at` in `org.timezone`, Saturday -> Monday (`+2d`), Sunday -> Monday (`+1d`), adds `N` Mon–Fri business days, sets `23:59:59.999` org-local -> UTC `acknowledgement_deadline_at`.
-  - BullMQ repeatable job `overdue-deadline-scan` (`* * * * *`) in `server/src/worker/`: atomically claims `REPORTED` claims past deadline (`overdue_notified_at IS NULL`) and sends `ACKNOWLEDGEMENT_OVERDUE` email to all active `ADMIN`s in that org.
-  - BullMQ `email-notification` queue + Nodemailer -> Mailpit for all 3 triggers: (1) `APPROVAL_REQUIRED` (on entering `IN_ASSESSMENT` or reassignment), (2) `CLAIM_DENIED_OR_INFO_REQUESTED` (to `acknowledged_by_user_id`), (3) `ACKNOWLEDGEMENT_OVERDUE` (to org `ADMIN`s).
-  - React Claim List & Detail overdue badges + deadline countdown/display.
+  - `server/src/domain/deadlines.ts` business-day deadline calculator (`E6`): evaluates `received_at` in `org.timezone`, Saturday -> Monday (`+2d`), Sunday -> Monday (`+1d`), adds `N` Mon–Fri business days (`1..60`), converts `23:59:59.999` org-local -> exact UTC `acknowledgement_deadline_at` across DST transitions via native `Intl.DateTimeFormat`.
+  - BullMQ repeatable job `overdue-deadline-scan` (`* * * * *`) in `server/src/worker/overdueDeadlineWorker.ts`: scans per org via `idx_claims_org_deadline`, atomically stamps `overdue_notified_at` (`WHERE overdue_notified_at IS NULL`), writes `SYSTEM` `CLAIM_OVERDUE_NOTIFIED` audit log, and enqueues `ACKNOWLEDGEMENT_OVERDUE` email to all active `ADMIN`s in that org once.
+  - BullMQ `email-notification` queue + `nodemailer` (`server/src/infra/mailer.ts`, `server/src/worker/emailNotificationWorker.ts`) -> Mailpit (`:1025`) for all 3 triggers: (1) `APPROVAL_REQUIRED` (on `acknowledge`, `respond-info`, `reassign`, excluding `acknowledged_by_user_id`), (2) `CLAIM_DENIED_OR_INFO_REQUESTED` (on `AUTO_DENY`, `deny`, `request-info` to `acknowledged_by_user_id`), (3) `ACKNOWLEDGEMENT_OVERDUE` (to org `ADMIN`s), strictly omitting `policyholder_dob`.
+  - React Claim List & Detail SLA countdown / overdue badges (`formatSlaStatus`) + overdue alert banner.
 - **Measurable Acceptance Criteria**:
   1. Unit tests verify Friday/Saturday/Sunday receipt, `Europe/London` & `America/New_York` DST spring-forward/fall-back transitions, and custom `N` (`1..60`).
   2. Integration test against real Mailpit API (`http://mailpit:8025/api/v1/messages`) confirms delivery & recipients for all 3 triggers, and confirms overdue notification fires **once** (`overdue_notified_at` prevents duplicate emails on subsequent 1-min ticks).
-- **Automated Verification**: Vitest deadline unit suite + real Mailpit integration test + Antigravity Browser check for overdue badge.
-- **Evidence Log**: _Pending M4.3 execution._
+- **Automated Verification**: Vitest deadline unit suite (`tests/unit/deadlines.test.ts`) + real Mailpit/worker integration test (`tests/integration/m4-deadlines-and-emails.test.ts`).
+- **Evidence Log (`2026-12-16`)**:
+  - `docker compose up -d --build` exited `0`; all 8 runtime services `Up (healthy)`; `worker-1` logs confirmed `pdf-extraction`, `email-notification`, `overdue-deadline-scan` workers active and repeatable `* * * * *` scheduler registered.
+  - `docker compose --profile test run --rm --build test-runner` passed **11 test files, 58/58 tests** in `5.32s`, including `tests/unit/deadlines.test.ts` (5 tests: weekday, Sat/Sun roll to Mon, local midnight timezone shift, `Europe/London` & `America/New_York` DST spring-forward/fall-back, `1..60` bounds) and `tests/integration/m4-deadlines-and-emails.test.ts` (3 tests against live `nginx`, `worker`, MySQL 8.4, Redis 8, and real Mailpit HTTP API `http://mailpit:8025/api/v1/messages`: exact `E6` deadline persisted on `POST /claims`, `* * * * *` scheduler verified, all 3 email triggers delivered to exact recipients excluding acknowledger & omitting DOB, and second overdue scan sent `0` duplicate emails).
 
 ---
 

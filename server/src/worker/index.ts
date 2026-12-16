@@ -2,9 +2,12 @@ import http from 'node:http';
 import { getEnv } from '../config/env.js';
 import { closeDbPool, getDbPool } from '../infra/db.js';
 import { checkReadiness } from '../infra/health.js';
-import { closeQueues } from '../infra/queues.js';
+import { closeMailer } from '../infra/mailer.js';
+import { closeQueues, registerOverdueScanRepeatableJob } from '../infra/queues.js';
 import { closeRedisClient, getRedisClient } from '../infra/redis.js';
 import { closeS3Client, getS3Client } from '../infra/s3.js';
+import { createEmailNotificationWorker } from './emailNotificationWorker.js';
+import { createOverdueDeadlineWorker } from './overdueDeadlineWorker.js';
 import { createPdfExtractionWorker } from './pdfExtractionWorker.js';
 
 const env = getEnv();
@@ -15,6 +18,18 @@ getRedisClient();
 getS3Client();
 
 const pdfExtractionWorker = createPdfExtractionWorker(env.INSTANCE_ID);
+const emailNotificationWorker = createEmailNotificationWorker(env.INSTANCE_ID);
+const overdueDeadlineWorker = createOverdueDeadlineWorker(env.INSTANCE_ID);
+
+void registerOverdueScanRepeatableJob()
+  .then(() => {
+    console.log(
+      `[${env.INSTANCE_ID}] Registered repeatable overdue-deadline-scan scheduler (* * * * *)`,
+    );
+  })
+  .catch((err) => {
+    console.error(`[${env.INSTANCE_ID}] Failed to register overdue-deadline-scan scheduler:`, err);
+  });
 
 const healthServer = http.createServer((req, res) => {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -51,7 +66,7 @@ const healthServer = http.createServer((req, res) => {
 
 healthServer.listen(env.WORKER_HEALTH_PORT, '0.0.0.0', () => {
   console.log(
-    `[${env.INSTANCE_ID}] Worker health server listening on port ${env.WORKER_HEALTH_PORT} (pdf-extraction worker active)`,
+    `[${env.INSTANCE_ID}] Worker health server listening on port ${env.WORKER_HEALTH_PORT} (pdf-extraction, email-notification, overdue-deadline-scan active)`,
   );
 });
 
@@ -68,7 +83,10 @@ async function shutdown(signal: string): Promise<void> {
 
   await Promise.allSettled([
     pdfExtractionWorker.close(),
+    emailNotificationWorker.close(),
+    overdueDeadlineWorker.close(),
     closeQueues(),
+    closeMailer(),
     closeDbPool(),
     closeRedisClient(),
   ]);

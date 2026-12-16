@@ -12,6 +12,7 @@ import {
   EXTRACTION_STATUS_LABELS,
   EXTRACTION_STATUS_STYLES,
   formatDateTimeInTz,
+  formatSlaStatus,
   TYPE_OF_LOSS_LABELS,
   TYPE_OF_LOSS_OPTIONS,
 } from '../lib/claims';
@@ -319,14 +320,25 @@ export function ClaimsListPage() {
                   </td>
 
                   <td className="px-4 py-3 text-xs">
-                    <div className="text-slate-700">
-                      {formatDateTimeInTz(claim.acknowledgementDeadlineAt, displayTz)}
-                    </div>
-                    {claim.isOverdue && (
-                      <span className="mt-1 inline-flex rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-rose-800 uppercase">
-                        Overdue
-                      </span>
-                    )}
+                    {(() => {
+                      const sla = formatSlaStatus(
+                        claim.status,
+                        claim.acknowledgementDeadlineAt,
+                        claim.acknowledgedAt,
+                      );
+                      return (
+                        <div>
+                          <div className="text-slate-700">
+                            {formatDateTimeInTz(claim.acknowledgementDeadlineAt, displayTz)}
+                          </div>
+                          <span
+                            className={`mt-1 inline-flex rounded-full border px-2 py-0.5 text-[10px] font-semibold ${sla.className}`}
+                          >
+                            {sla.label}
+                          </span>
+                        </div>
+                      );
+                    })()}
                   </td>
 
                   <td className="px-4 py-3 text-right">
