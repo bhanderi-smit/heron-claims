@@ -28,6 +28,7 @@ import { generateUuidV7 } from '../../domain/uuid.js';
 import { getDbPool } from '../../infra/db.js';
 import { badRequest, notFound } from '../errors.js';
 import { requireAuth, requireRoles } from '../middleware/auth.js';
+import { previewRateLimit } from '../middleware/rateLimit.js';
 import { writeAuditLog } from '../services/audit.js';
 
 type ApprovalRuleQueryRow = ApprovalRuleRow & RowDataPacket;
@@ -294,7 +295,7 @@ export function createApprovalRulesRouter(): Router {
   });
 
   // POST /api/v1/approval-rules/preview — Read-only dry-run preview of a draft rule against existing org claims (DEF-1)
-  router.post('/preview', async (req: Request, res: Response) => {
+  router.post('/preview', previewRateLimit, async (req: Request, res: Response) => {
     const auth = req.auth!;
     const input = previewApprovalRuleSchema.parse(req.body);
     const pool = getDbPool();

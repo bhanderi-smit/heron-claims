@@ -15,6 +15,20 @@ import { getRedisClient } from './redis.js';
 
 export type MetricsServiceRole = 'api' | 'worker';
 
+export const RATE_LIMIT_SCOPES = [
+  'public_api',
+  'public_invalid_key',
+  'auth_login_ip',
+  'auth_login_account',
+  'app_api',
+  'app_api_ip',
+  'heavy_export',
+  'heavy_upload',
+  'heavy_preview',
+] as const;
+
+export type RateLimitScope = (typeof RATE_LIMIT_SCOPES)[number];
+
 const WORKER_JOBS_REDIS_KEY = 'metrics:worker:jobs';
 const REDIS_SCRAPE_TIMEOUT_MS = 2_000;
 const BULLMQ_STATES = ['waiting', 'active', 'delayed', 'failed'] as const;
@@ -28,6 +42,7 @@ interface MetricsState {
   register: Registry;
   httpRequestsTotal: Counter<'method' | 'route' | 'status_code'>;
   httpRequestDurationSeconds: Histogram<'method' | 'route' | 'status_code'>;
+  rateLimitExceededTotal: Counter<'scope'>;
   workerJobsTotal: Counter<'queue' | 'status'>;
   workerJobDurationSeconds: Histogram<'queue' | 'status'>;
 }
@@ -155,6 +170,19 @@ export function initMetrics(service: MetricsServiceRole = 'api'): MetricsState {
     registers: [register],
   });
 
+  const rateLimitExceededTotal = new Counter({
+    name: 'heron_claims_rate_limit_exceeded_total',
+    help: 'Total HTTP requests rejected with 429 due to rate limiting, partitioned by scope',
+    labelNames: ['scope'] as const,
+    registers: [register],
+  });
+
+  if (service === 'api') {
+    for (const scope of RATE_LIMIT_SCOPES) {
+      rateLimitExceededTotal.inc({ scope }, 0);
+    }
+  }
+
   const workerJobsTotal = new Counter({
     name: 'heron_claims_worker_jobs_total',
     help: 'Total BullMQ jobs processed by this worker instance',
@@ -246,6 +274,7 @@ export function initMetrics(service: MetricsServiceRole = 'api'): MetricsState {
     register,
     httpRequestsTotal,
     httpRequestDurationSeconds,
+    rateLimitExceededTotal,
     workerJobsTotal,
     workerJobDurationSeconds,
   };
@@ -275,6 +304,16 @@ export function createHttpMetricsMiddleware(): RequestHandler {
 
     next();
   };
+}
+
+const KNOWN_RATE_LIMIT_SCOPES = new Set<string>(RATE_LIMIT_SCOPES);
+
+export function recordRateLimitExceeded(scope: RateLimitScope): void {
+  if (!KNOWN_RATE_LIMIT_SCOPES.has(scope)) {
+    return;
+  }
+  const metrics = initMetrics('api');
+  metrics.rateLimitExceededTotal.inc({ scope }, 1);
 }
 
 const KNOWN_QUEUE_SET = new Set<string>(METRICS_QUEUE_NAMES);

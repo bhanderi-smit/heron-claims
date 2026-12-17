@@ -20,6 +20,49 @@ export function getRedisClient(): Redis {
   return healthRedis;
 }
 
+/**
+ * Returns the shared Redis client once ready. If the client is still completing its
+ * initial TCP handshake (`connecting` / `connect` / `wait`), awaits `ready` up to
+ * `timeoutMs` so the first request after process boot does not fail with
+ * "Stream isn't writeable and enableOfflineQueue options is false".
+ */
+export async function getReadyRedisClient(timeoutMs = 1500): Promise<Redis> {
+  const redis = getRedisClient();
+  if (redis.status === 'ready') {
+    return redis;
+  }
+  if (redis.status !== 'connecting' && redis.status !== 'connect' && redis.status !== 'wait') {
+    return redis;
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      redis.off('ready', onReady);
+      redis.off('error', onError);
+      redis.off('end', onEnd);
+      if (err) reject(err);
+      else resolve();
+    };
+    const onReady = () => finish();
+    const onError = (err: Error) => finish(err);
+    const onEnd = () => finish(new Error('Redis connection ended before becoming ready'));
+    const timer = setTimeout(
+      () => finish(new Error(`Timed out waiting ${timeoutMs}ms for Redis ready`)),
+      timeoutMs,
+    );
+
+    redis.once('ready', onReady);
+    redis.once('error', onError);
+    redis.once('end', onEnd);
+  });
+
+  return redis;
+}
+
 export interface BullMqRedisConnection {
   host: string;
   port: number;

@@ -1,9 +1,13 @@
 import type { NextFunction, Request, Response } from 'express';
 import type { RowDataPacket } from 'mysql2/promise';
+import { getEnv } from '../../config/env.js';
 import type { UserRole } from '../../domain/enums.js';
 import { getDbPool } from '../../infra/db.js';
+import { recordRateLimitExceeded } from '../../infra/metrics.js';
+import { consumeSlidingWindowRateLimit, RATE_LIMIT_WINDOW_MS } from '../../infra/rateLimiter.js';
 import { verifyAccessToken } from '../auth/jwt.js';
-import { forbidden, unauthorized } from '../errors.js';
+import { forbidden, tooManyRequests, unauthorized } from '../errors.js';
+import { applyRateLimitHeaders, formatRetryAfter } from './rateLimit.js';
 
 interface AuthUserRow extends RowDataPacket {
   id: string;
@@ -15,7 +19,7 @@ interface AuthUserRow extends RowDataPacket {
   is_active: number | boolean;
 }
 
-export async function requireAuth(req: Request, _res: Response, next: NextFunction): Promise<void> {
+export async function requireAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
   const header = req.headers.authorization;
   if (!header || !header.startsWith('Bearer ')) {
     throw unauthorized('UNAUTHORIZED', 'Missing or invalid Authorization header');
@@ -57,6 +61,22 @@ export async function requireAuth(req: Request, _res: Response, next: NextFuncti
     fullName: user.full_name,
     timezone: user.timezone,
   };
+
+  // Tier 2A: Authenticated per-user sliding-window rate limit across all /api/v1/* endpoints
+  const env = getEnv();
+  const rateLimit = await consumeSlidingWindowRateLimit({
+    key: `ratelimit:app:user:${user.id}`,
+    limit: env.APP_API_RATE_LIMIT_PER_MIN,
+    windowMs: RATE_LIMIT_WINDOW_MS,
+  });
+  applyRateLimitHeaders(res, rateLimit);
+  if (!rateLimit.allowed) {
+    recordRateLimitExceeded('app_api');
+    throw tooManyRequests(
+      'RATE_LIMIT_EXCEEDED',
+      `Rate limit of ${rateLimit.limit} requests per minute exceeded. Please try again in ${formatRetryAfter(rateLimit.retryAfterSec)}.`,
+    );
+  }
 
   next();
 }

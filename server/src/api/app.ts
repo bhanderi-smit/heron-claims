@@ -13,6 +13,7 @@ import {
   withMetricsMount,
 } from '../infra/metrics.js';
 import { AppError } from './errors.js';
+import { appApiIpRateLimit } from './middleware/rateLimit.js';
 import { getOpenApiDocument } from './openapi.js';
 import { createApiKeysRouter } from './routes/apiKeys.js';
 import { createApprovalRulesRouter } from './routes/approvalRules.js';
@@ -126,7 +127,8 @@ export function createApp(): Express {
   // Public Partner REST API (/public/v1/*)
   app.use('/public/v1/claims', withMetricsMount('/public/v1/claims'), createPublicClaimsRouter());
 
-  // App REST API (/api/v1/*)
+  // App REST API (/api/v1/*) — coarse IP safeguard before per-user & per-action rate limiters
+  app.use('/api/v1', appApiIpRateLimit);
   app.use('/api/v1/auth', withMetricsMount('/api/v1/auth'), createAuthRouter());
   app.use('/api/v1/organisation', withMetricsMount('/api/v1/organisation'), createOrganisationRouter());
   app.use('/api/v1/users', withMetricsMount('/api/v1/users'), createUsersRouter());

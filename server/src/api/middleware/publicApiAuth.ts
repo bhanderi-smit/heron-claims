@@ -1,11 +1,20 @@
 import type { NextFunction, Request, Response } from 'express';
 import type { RowDataPacket } from 'mysql2/promise';
+import { getEnv } from '../../config/env.js';
 import { API_KEY_PREFIX, hashApiKey } from '../../domain/apiKeyUtils.js';
 import type { ApiKeyAccessLevel } from '../../domain/enums.js';
 import { getDbPool } from '../../infra/db.js';
-import { consumeApiKeyRateLimit } from '../../infra/rateLimiter.js';
+import { recordRateLimitExceeded } from '../../infra/metrics.js';
+import {
+  consumeApiKeyRateLimit,
+  consumeSlidingWindowRateLimit,
+  getClientIp,
+  peekSlidingWindowRateLimit,
+  RATE_LIMIT_WINDOW_MS,
+} from '../../infra/rateLimiter.js';
 import { getRedisClient } from '../../infra/redis.js';
 import { forbidden, tooManyRequests, unauthorized } from '../errors.js';
+import { applyRateLimitHeaders, formatRetryAfter } from './rateLimit.js';
 
 interface ApiKeyAuthRow extends RowDataPacket {
   id: string;
@@ -52,13 +61,42 @@ export async function requirePublicApiKey(
   res: Response,
   next: NextFunction,
 ): Promise<void> {
+  const env = getEnv();
+  const invalidKeyLimit = env.PUBLIC_API_INVALID_KEY_LIMIT_PER_MIN;
+  const invalidKeyBucket = `ratelimit:public_invalid_ip:${getClientIp(req)}`;
+
+  // Pre-DB guard against invalid API key flooding from a single IP
+  const invalidPeek = await peekSlidingWindowRateLimit({
+    key: invalidKeyBucket,
+    limit: invalidKeyLimit,
+    windowMs: RATE_LIMIT_WINDOW_MS,
+  });
+  if (!invalidPeek.allowed) {
+    applyRateLimitHeaders(res, invalidPeek);
+    recordRateLimitExceeded('public_invalid_key');
+    throw tooManyRequests(
+      'RATE_LIMIT_EXCEEDED',
+      `Too many invalid API key attempts. Please try again in ${formatRetryAfter(invalidPeek.retryAfterSec)}.`,
+    );
+  }
+
+  const recordInvalidKeyAttempt = async (): Promise<void> => {
+    await consumeSlidingWindowRateLimit({
+      key: invalidKeyBucket,
+      limit: invalidKeyLimit,
+      windowMs: RATE_LIMIT_WINDOW_MS,
+    });
+  };
+
   const header = req.headers.authorization;
   if (!header || !header.startsWith('Bearer ')) {
+    await recordInvalidKeyAttempt();
     throw unauthorized('UNAUTHORIZED', 'Missing or invalid Authorization Bearer API key');
   }
 
   const rawKey = header.slice('Bearer '.length).trim();
   if (!rawKey || !rawKey.startsWith(API_KEY_PREFIX)) {
+    await recordInvalidKeyAttempt();
     throw unauthorized('INVALID_API_KEY', 'Invalid API key format');
   }
 
@@ -76,25 +114,25 @@ export async function requirePublicApiKey(
 
   const keyRow = rows[0];
   if (!keyRow) {
+    await recordInvalidKeyAttempt();
     throw unauthorized('INVALID_API_KEY', 'Invalid API key');
   }
 
   if (keyRow.revoked_at !== null) {
+    await recordInvalidKeyAttempt();
     throw unauthorized('API_KEY_REVOKED', 'API key has been revoked');
   }
 
   const limitPerMin = Math.max(1, Number(keyRow.rate_limit_per_min));
   const rateLimit = await consumeApiKeyRateLimit(keyRow.id, limitPerMin);
 
-  res.setHeader('X-RateLimit-Limit', String(rateLimit.limit));
-  res.setHeader('X-RateLimit-Remaining', String(rateLimit.remaining));
-  res.setHeader('X-RateLimit-Reset', String(rateLimit.resetEpochSec));
+  applyRateLimitHeaders(res, rateLimit);
 
   if (!rateLimit.allowed) {
-    res.setHeader('Retry-After', String(rateLimit.retryAfterSec));
+    recordRateLimitExceeded('public_api');
     throw tooManyRequests(
       'RATE_LIMIT_EXCEEDED',
-      `Rate limit of ${rateLimit.limit} requests per minute exceeded. Retry after ${rateLimit.retryAfterSec}s.`,
+      `Rate limit of ${rateLimit.limit} requests per minute exceeded. Please try again in ${formatRetryAfter(rateLimit.retryAfterSec)}.`,
     );
   }
 

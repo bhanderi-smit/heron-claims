@@ -422,3 +422,21 @@ Per `docs/ASSIGNMENT.md` ("If you have time"), these 5 optional enhancements wer
   - `docker compose --profile test run --rm --build test-runner`: **23 test files, 109/109 tests passed** in `6.58s` (`tests/unit/def-batch2-preview-and-mentions.test.ts` + real Docker `tests/integration/def-batch2-preview-and-comments.test.ts`).
   - Live 200k preview benchmark & MySQL `EXPLAIN` (`heron-home-uk`, `200,011` claims): zero filesorts (`type=range`, `Using where; Using index`), `OPEN` `p95 = 132.3ms`, `ALL` `p95 = 68.6ms–105.7ms` (`scanned: 10,000`, `isTruncated: true`).
   - Live `/metrics` verified `0` UUID leaks with exact normalized routes (`/api/v1/approval-rules/preview`, `/api/v1/claims/:id/comments`, `/api/v1/claims/:id/mentionable-users`); SPA routes `/admin/approval-rules` & `/claims` return `200`; `docs/ASSIGNMENT.md` and `samples/` untouched.
+
+---
+
+## 5. Production Hardening Backlog
+
+- **Hardening Batch 1 — Multi-Tier Redis Sliding-Window Rate Limiting** (`[x]` Approved by User `2026-12-17`):
+  - **Scope**: Zero new npm packages; generalized atomic Redis Lua sliding-window (`consumeSlidingWindowRateLimit`, read-only `peekSlidingWindowRateLimit`, `resetRateLimitKey`, `RATE_LIMIT_FAIL_OPEN=true`, cold-start `getReadyRedisClient()`) across `server/src/infra/{rateLimiter,redis,metrics}.ts` and `server/src/api/middleware/rateLimit.ts`.
+  - **Enforced Tiers**:
+    1. `POST /api/v1/auth/login`: `10` failed attempts / `15 min` per `(IP + SHA-256(email))` checked pre-bcrypt & cleared on success + `120/min` per-IP burst ceiling.
+    2. `/api/v1/*`: `300/min` per authenticated user (NAT-office safe) + `600/min` coarse per-IP safeguard.
+    3. Heavy endpoints: `10/min` exports (`POST /api/v1/claims/exports`), `30/min` PDF uploads (`POST /api/v1/claims`, enforced before Multer), `30/min` rule previews (`POST /api/v1/approval-rules/preview`).
+    4. `/public/v1/*`: `30/min` pre-DB invalid-key IP guard + existing per-key `rate_limit_per_min` (`120/min` default).
+    5. Exempt: `/health/live`, `/health/ready`, `/metrics`, `/openapi.json`, `/docs`.
+    6. Observability: `heron_claims_rate_limit_exceeded_total{scope}` Prometheus counter across all 9 bounded scopes.
+  - **Verification Log (`2026-12-17`)**:
+    - `docker compose up -d --build --wait` + `docker compose restart nginx`: all 8 runtime containers `Up (healthy)`.
+    - `docker compose --profile test run --rm --build test-runner`: **25 test files, 120/120 tests passed** in `6.96s` (`tests/unit/rate-limiter.test.ts` 7/7 + real Docker `tests/integration/rate-limit-hardening.test.ts` 4/4 + full regression).
+    - Live `http://localhost:8080/metrics` verified `heron_claims_rate_limit_exceeded_total` reporting exact real 429 counts (`public_api`, `auth_login_account`, `heavy_export`); `git status --short docs/ASSIGNMENT.md samples/` completely clean.

@@ -5,6 +5,11 @@ const booleanString = z
   .optional()
   .transform((val) => val === 'true' || val === '1');
 
+const booleanStringDefaultTrue = z
+  .enum(['true', 'false', '1', '0', ''])
+  .optional()
+  .transform((val) => (val === undefined || val === '' ? true : val === 'true' || val === '1'));
+
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('production'),
   INSTANCE_ID: z.string().min(1).default('api-local'),
@@ -48,6 +53,16 @@ const envSchema = z.object({
     ),
 
   PUBLIC_API_RATE_LIMIT_PER_MIN: z.coerce.number().int().min(1).default(120),
+  PUBLIC_API_INVALID_KEY_LIMIT_PER_MIN: z.coerce.number().int().min(1).default(30),
+  AUTH_LOGIN_FAIL_LIMIT: z.coerce.number().int().min(1).default(10),
+  AUTH_LOGIN_FAIL_WINDOW_SEC: z.coerce.number().int().min(10).default(900),
+  AUTH_LOGIN_IP_LIMIT_PER_MIN: z.coerce.number().int().min(1).default(120),
+  APP_API_RATE_LIMIT_PER_MIN: z.coerce.number().int().min(1).default(300),
+  APP_API_IP_RATE_LIMIT_PER_MIN: z.coerce.number().int().min(1).default(600),
+  EXPORT_RATE_LIMIT_PER_MIN: z.coerce.number().int().min(1).default(10),
+  UPLOAD_RATE_LIMIT_PER_MIN: z.coerce.number().int().min(1).default(30),
+  PREVIEW_RATE_LIMIT_PER_MIN: z.coerce.number().int().min(1).default(30),
+  RATE_LIMIT_FAIL_OPEN: booleanStringDefaultTrue,
   WEBHOOK_ALLOW_PRIVATE_NETWORKS: booleanString,
   METRICS_AUTH_TOKEN: z.string().default(''),
 });
@@ -61,4 +76,8 @@ export function getEnv(): AppEnv {
     cachedEnv = envSchema.parse(process.env);
   }
   return cachedEnv;
+}
+
+export function resetEnvCache(): void {
+  cachedEnv = null;
 }

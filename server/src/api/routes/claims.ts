@@ -76,6 +76,7 @@ import {
 import { getActiveViewers } from '../../realtime/presence.js';
 import { badRequest, conflict, forbidden, notFound, unprocessableEntity } from '../errors.js';
 import { requireAuth, requireRoles } from '../middleware/auth.js';
+import { exportRateLimit, uploadRateLimit } from '../middleware/rateLimit.js';
 import { uploadClaimPdfSingle, validateUploadedPdf } from '../middleware/upload.js';
 import { writeAuditLog } from '../services/audit.js';
 import { buildClaimFilterWhere } from '../services/claimFilters.js';
@@ -658,6 +659,7 @@ export function createClaimsRouter(): Router {
   router.post(
     '/',
     requireRoles('HANDLER', 'ADMIN'),
+    uploadRateLimit,
     uploadClaimPdfSingle,
     async (req: Request, res: Response) => {
       const auth = req.auth!;
@@ -804,7 +806,7 @@ export function createClaimsRouter(): Router {
   );
 
   // POST /api/v1/claims/exports — Create async CSV export job honoring active filters & role scope
-  router.post('/exports', async (req: Request, res: Response) => {
+  router.post('/exports', exportRateLimit, async (req: Request, res: Response) => {
     const auth = req.auth!;
     const rawInput =
       req.body && typeof req.body === 'object' && Object.keys(req.body as Record<string, unknown>).length > 0
