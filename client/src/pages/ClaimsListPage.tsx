@@ -55,6 +55,7 @@ export function ClaimsListPage() {
 
   const canUpload = user?.role === 'HANDLER' || user?.role === 'ADMIN';
   const isAdmin = user?.role === 'ADMIN';
+  const isAdjuster = user?.role === 'ADJUSTER';
   const currency = organisation?.currency ?? 'GBP';
   const orgTimezone = organisation?.timezone ?? 'Europe/London';
   const displayTz = user?.timezone ?? orgTimezone;
@@ -454,11 +455,13 @@ export function ClaimsListPage() {
             className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900"
           >
             <option value="">All states</option>
-            {Object.entries(CLAIM_STATUS_LABELS).map(([key, label]) => (
-              <option key={key} value={key}>
-                {label}
-              </option>
-            ))}
+            {Object.entries(CLAIM_STATUS_LABELS)
+              .filter(([key]) => !isAdjuster || key !== 'REPORTED')
+              .map(([key, label]) => (
+                <option key={key} value={key}>
+                  {label}
+                </option>
+              ))}
           </select>
 
           {isAdmin && (
@@ -587,18 +590,20 @@ export function ClaimsListPage() {
             <option value="acknowledgementDeadlineAt:desc">Latest SLA deadline</option>
           </select>
 
-          <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700">
-            <input
-              type="checkbox"
-              checked={overdueOnly}
-              onChange={(e) => {
-                setOverdueOnly(e.target.checked);
-                resetToFirstPage();
-              }}
-              className="h-4 w-4 rounded border-slate-300 text-slate-900"
-            />
-            Overdue only
-          </label>
+          {!isAdjuster && (
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700">
+              <input
+                type="checkbox"
+                checked={overdueOnly}
+                onChange={(e) => {
+                  setOverdueOnly(e.target.checked);
+                  resetToFirstPage();
+                }}
+                className="h-4 w-4 rounded border-slate-300 text-slate-900"
+              />
+              Overdue only
+            </label>
+          )}
 
           <div className="ml-auto flex flex-wrap items-center gap-2">
             <select
