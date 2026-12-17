@@ -318,7 +318,7 @@ export function ClaimDetailPage() {
         </Link>
         <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-6 text-sm text-red-700">
           {error instanceof ApiError && error.status === 404
-            ? 'Claim not found or you do not have permission to view it.'
+            ? 'Not found.'
             : error instanceof Error
               ? error.message
               : 'Unable to load claim.'}
@@ -422,6 +422,57 @@ export function ClaimDetailPage() {
         currentUserId={user?.id}
         isConnected={isSocketConnected}
       />
+
+      {/* Soft, Non-Blocking Possible Duplicate Claim Banner */}
+      {claim.possibleDuplicates && claim.possibleDuplicates.length > 0 && (
+        <div
+          role="alert"
+          className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex rounded-full bg-amber-200/80 px-2 py-0.5 text-[11px] font-bold tracking-wide text-amber-900 uppercase">
+              Possible Duplicate
+            </span>
+            <span className="font-semibold">
+              {claim.possibleDuplicates.length === 1
+                ? '1 similar existing claim found in this organisation.'
+                : `${claim.possibleDuplicates.length} similar existing claims found in this organisation.`}
+            </span>
+            <span className="text-xs text-amber-800">
+              (Soft warning — workflow is not blocked. Verify before approving or paying to avoid duplicate payouts.)
+            </span>
+          </div>
+          <ul className="mt-2 space-y-1 text-xs">
+            {claim.possibleDuplicates.map((dup) => (
+              <li key={dup.id} className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <Link
+                  to={`/claims/${dup.id}`}
+                  className="font-mono font-semibold text-amber-950 underline decoration-amber-500 underline-offset-2 hover:text-amber-800"
+                >
+                  {dup.claimReference}
+                </Link>
+                <span
+                  className={`inline-flex rounded-full border px-2 py-0.5 text-[10px] font-semibold ${CLAIM_STATUS_STYLES[dup.status]}`}
+                >
+                  {CLAIM_STATUS_LABELS[dup.status]}
+                </span>
+                {dup.policyNumber && <span className="font-mono text-amber-900">Policy {dup.policyNumber}</span>}
+                {dup.amountClaimed && (
+                  <span className="font-medium text-amber-900">
+                    {formatCurrencyAmount(dup.amountClaimed, currency)}
+                  </span>
+                )}
+                <span className="text-amber-800">
+                  Received {formatDateTimeInTz(dup.receivedAt, displayTz)} •{' '}
+                  {dup.matchReason === 'POLICY_INCIDENT_AMOUNT'
+                    ? 'Same policy, incident date & amount'
+                    : 'Identical PDF uploaded within 24h'}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {/* Overdue SLA Warning Banner */}
       {claim.isOverdue && (

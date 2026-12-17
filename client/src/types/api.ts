@@ -349,6 +349,21 @@ export interface ClaimSummaryDto {
   updatedAt: string;
 }
 
+export type PossibleDuplicateMatchReason =
+  | 'POLICY_INCIDENT_AMOUNT'
+  | 'RECENT_IDENTICAL_PDF';
+
+export interface PossibleDuplicateClaimDto {
+  id: string;
+  claimReference: string;
+  status: ClaimStatus;
+  receivedAt: string;
+  incidentDate: string | null;
+  amountClaimed: string | null;
+  policyNumber: string | null;
+  matchReason: PossibleDuplicateMatchReason;
+}
+
 export interface ClaimDetailDto extends ClaimSummaryDto {
   extractedText: string | null;
   history: ClaimAuditEntryDto[];
@@ -357,6 +372,7 @@ export interface ClaimDetailDto extends ClaimSummaryDto {
   payments: ClaimPaymentDto[];
   comments: ClaimCommentDto[];
   activeViewers: ClaimActiveViewerDto[];
+  possibleDuplicates?: PossibleDuplicateClaimDto[];
 }
 
 export interface PagePaginationMeta {

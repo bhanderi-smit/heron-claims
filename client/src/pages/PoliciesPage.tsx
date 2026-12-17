@@ -60,6 +60,7 @@ export function PoliciesPage() {
   const [showCreate, setShowCreate] = useState(false);
   const [viewingPolicy, setViewingPolicy] = useState<PolicyDto | null>(null);
   const [editingPolicy, setEditingPolicy] = useState<PolicyDto | null>(null);
+  const [policyNotice, setPolicyNotice] = useState<string | null>(null);
 
   const canWritePolicies = user?.role === 'HANDLER' || user?.role === 'ADMIN';
   const isHandler = user?.role === 'HANDLER';
@@ -133,6 +134,22 @@ export function PoliciesPage() {
           <option value="LANDLORD">Landlord</option>
         </select>
       </div>
+
+      {policyNotice && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-3 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800"
+        >
+          <span>{policyNotice}</span>
+          <button
+            type="button"
+            onClick={() => setPolicyNotice(null)}
+            className="cursor-pointer rounded px-2 py-0.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {error && (
         <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700">
@@ -238,8 +255,9 @@ export function PoliciesPage() {
         <CreatePolicyModal
           currency={currency}
           onClose={() => setShowCreate(false)}
-          onCreated={() => {
+          onCreated={(created) => {
             setShowCreate(false);
+            setPolicyNotice(`Policy ${created.policyNumber} created successfully.`);
             void queryClient.invalidateQueries({ queryKey: ['policies'] });
           }}
         />
@@ -251,8 +269,9 @@ export function PoliciesPage() {
           isHandler={isHandler}
           currency={currency}
           onClose={() => setEditingPolicy(null)}
-          onUpdated={() => {
+          onUpdated={(updated) => {
             setEditingPolicy(null);
+            setPolicyNotice(`Policy ${updated.policyNumber} updated successfully.`);
             void queryClient.invalidateQueries({ queryKey: ['policies'] });
           }}
         />
@@ -276,7 +295,7 @@ function CreatePolicyModal({
 }: {
   currency: string;
   onClose: () => void;
-  onCreated: () => void;
+  onCreated: (policy: PolicyDto) => void;
 }) {
   const [serverError, setServerError] = useState<string | null>(null);
   const {
@@ -300,7 +319,7 @@ function CreatePolicyModal({
         method: 'POST',
         body: values,
       }),
-    onSuccess: () => onCreated(),
+    onSuccess: (res) => onCreated(res.policy),
     onError: (err) => {
       setServerError(err instanceof ApiError ? err.message : 'Failed to create policy.');
     },
@@ -446,7 +465,7 @@ function EditPolicyModal({
   isHandler: boolean;
   currency: string;
   onClose: () => void;
-  onUpdated: () => void;
+  onUpdated: (policy: PolicyDto) => void;
 }) {
   const [serverError, setServerError] = useState<string | null>(null);
   const {
@@ -482,7 +501,7 @@ function EditPolicyModal({
         body: payload,
       });
     },
-    onSuccess: () => onUpdated(),
+    onSuccess: (res) => onUpdated(res.policy),
     onError: (err) => {
       setServerError(err instanceof ApiError ? err.message : 'Failed to update policy.');
     },

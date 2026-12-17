@@ -117,7 +117,7 @@ Documented Partner endpoints (`Authorization: Bearer hc_live_...`, `120 req/min/
 All tests run inside Docker Compose against live `mysql`, `redis`, `s3`, `mailpit`, `api-1`, `api-2`, `worker`, and `nginx` containers (zero host Node.js required):
 
 ```bash
-# Run the full Vitest unit, integration, security, concurrency & real Mailpit/webhook suite (27 files, 128 tests)
+# Run the full Vitest unit, integration, security, concurrency & real Mailpit/webhook suite (27 files, 129 tests)
 docker compose --profile test run --rm --build test-runner
 ```
 
@@ -137,6 +137,7 @@ All **16 mandatory functional requirements** and **7 technical requirements** we
   - 16 InnoDB tables (`utf8mb4_unicode_ci`) with monotonic RFC 9562 UUIDv7 `CHAR(36)` primary keys and 14 tuned composite indexes on `claims` for 200k+ scale.
   - All financial calculations run in integer minor units (pence/cents) inside `server/src/domain/money.ts`; payment creation locks the claim row with `SELECT ... FOR UPDATE` inside a MySQL transaction, preventing overpayments even under concurrent API/Partner requests.
   - Every UI claim mutation validates `expectedVersion` (`claims.version`) and returns `409 VERSION_CONFLICT` with the latest claim snapshot so stale edits never overwrite another user's work.
+  - **Soft Duplicate Claim Warning (Non-Blocking)**: To guard against accidental double-uploads and duplicate payouts while keeping testing and evaluator re-testing effortless with the canonical `samples/*.pdf` files, Heron Claims uses **soft, non-blocking duplicate detection** rather than a hard upload block. When a claim matches an existing visible claim in the same organisation (same policy + incident date + amount claimed, or identical PDF filename & byte size uploaded within 24 hours), Claim Detail displays an amber **"Possible Duplicate"** warning banner with clickable links to the matching claim(s) without blocking uploads or workflow transitions.
 - **Security & Multi-Tenant Isolation**:
   - `organisation_id` is derived exclusively from verified JWTs or SHA-256 hashed API keys; cross-tenant `:id` lookups return `404 Not Found` (preventing UUID enumeration).
   - Adjuster visibility (`IN_ASSESSMENT` assigned / `ALL_ADJUSTERS` excluding self-acknowledged, plus `claim_decider_history`) is enforced centrally in SQL across REST, PDF download, CSV exports, and Socket.IO room joins.

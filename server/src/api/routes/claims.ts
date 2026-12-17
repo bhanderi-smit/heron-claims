@@ -21,6 +21,7 @@ import {
   type ClaimJoinedRow,
   type ClaimPaymentRow,
   type ClaimSummaryDto,
+  type PossibleDuplicateClaimDto,
 } from '../../domain/claimDto.js';
 import { generateClaimReference } from '../../domain/claimReference.js';
 import { buildClaimVisibilityWhere, type ClaimVisibilityActor } from '../../domain/claimVisibility.js';
@@ -295,6 +296,164 @@ function decodeClaimCursor(
   }
 }
 
+interface DuplicateCandidateRow extends RowDataPacket {
+  id: string;
+  claim_reference: string;
+  status: ClaimStatus;
+  received_at: Date | string;
+  incident_date: Date | string | null;
+  amount_claimed: string | null;
+  policy_id: string | null;
+  policy_number_value: string | null;
+  p_policy_number: string | null;
+  source_pdf_filename: string;
+  source_pdf_size_bytes: number;
+}
+
+const MAX_POSSIBLE_DUPLICATES = 5;
+const RECENT_PDF_DUPLICATE_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+function normalizePolicyNumberKey(val: string | null | undefined): string | null {
+  if (!val) return null;
+  const trimmed = val.trim().toLowerCase();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Soft, non-blocking duplicate claim detector.
+ * Strictly tenant-scoped, Adjuster-visibility-scoped, DOB-free, and index-backed for 200k+ scale.
+ */
+async function findPossibleDuplicateClaims(
+  executor: Pool | PoolConnection,
+  claimRow: ClaimQueryRow,
+  actor: ClaimVisibilityActor,
+): Promise<PossibleDuplicateClaimDto[]> {
+  const vis = buildClaimVisibilityWhere(actor, 'c');
+  const resultsById = new Map<string, PossibleDuplicateClaimDto>();
+  const currentIncidentDate = normalizeDateOnly(claimRow.incident_date);
+  const currentPolicyKey = normalizePolicyNumberKey(
+    claimRow.p_policy_number ?? claimRow.policy_number_value,
+  );
+  const currentAmount = claimRow.amount_claimed !== null ? String(claimRow.amount_claimed) : null;
+
+  // Signal 1: Same amount_claimed + incident_date + policy identity (uses idx_claims_org_amount)
+  if (
+    currentAmount !== null &&
+    currentIncidentDate !== null &&
+    (claimRow.policy_id !== null || currentPolicyKey !== null)
+  ) {
+    const [amountMatches] = await executor.execute<DuplicateCandidateRow[]>(
+      `SELECT
+         c.id, c.claim_reference, c.status, c.received_at, c.incident_date,
+         c.amount_claimed, c.policy_id, c.policy_number_value,
+         p.policy_number AS p_policy_number,
+         c.source_pdf_filename, c.source_pdf_size_bytes
+       FROM claims c
+       LEFT JOIN policies p
+         ON p.id = c.policy_id AND p.organisation_id = c.organisation_id
+       WHERE c.organisation_id = ?
+         AND c.amount_claimed = ?
+         AND c.incident_date = ?
+         AND c.id <> ?
+         AND ${vis.sql}
+       ORDER BY c.received_at DESC, c.id DESC
+       LIMIT 25`,
+      [actor.organisationId, currentAmount, currentIncidentDate, claimRow.id, ...vis.params],
+    );
+
+    for (const row of amountMatches) {
+      if (resultsById.size >= MAX_POSSIBLE_DUPLICATES) break;
+      const candidatePolicyKey = normalizePolicyNumberKey(
+        row.p_policy_number ?? row.policy_number_value,
+      );
+      const samePolicy =
+        (claimRow.policy_id !== null && row.policy_id === claimRow.policy_id) ||
+        (currentPolicyKey !== null && candidatePolicyKey === currentPolicyKey);
+      if (!samePolicy) continue;
+
+      const receivedAt =
+        row.received_at instanceof Date ? row.received_at.toISOString() : new Date(row.received_at).toISOString();
+      resultsById.set(row.id, {
+        id: row.id,
+        claimReference: row.claim_reference,
+        status: row.status,
+        receivedAt,
+        incidentDate: normalizeDateOnly(row.incident_date),
+        amountClaimed: row.amount_claimed !== null ? String(row.amount_claimed) : null,
+        policyNumber: row.p_policy_number ?? row.policy_number_value ?? null,
+        matchReason: 'POLICY_INCIDENT_AMOUNT',
+      });
+    }
+  }
+
+  // Signal 2: Identical PDF filename & byte size uploaded within ±24h (bounded slice of idx_claims_org_received_id)
+  if (resultsById.size < MAX_POSSIBLE_DUPLICATES && claimRow.source_pdf_size_bytes > 0) {
+    const receivedMs =
+      claimRow.received_at instanceof Date
+        ? claimRow.received_at.getTime()
+        : new Date(claimRow.received_at).getTime();
+    const windowStart = new Date(receivedMs - RECENT_PDF_DUPLICATE_WINDOW_MS);
+    const windowEnd = new Date(receivedMs + RECENT_PDF_DUPLICATE_WINDOW_MS);
+
+    const [recentMatches] = await executor.execute<DuplicateCandidateRow[]>(
+      `SELECT
+         c.id, c.claim_reference, c.status, c.received_at, c.incident_date,
+         c.amount_claimed, c.policy_id, c.policy_number_value,
+         p.policy_number AS p_policy_number,
+         c.source_pdf_filename, c.source_pdf_size_bytes
+       FROM claims c
+       LEFT JOIN policies p
+         ON p.id = c.policy_id AND p.organisation_id = c.organisation_id
+       WHERE c.organisation_id = ?
+         AND c.received_at >= ?
+         AND c.received_at <= ?
+         AND c.source_pdf_filename = ?
+         AND c.source_pdf_size_bytes = ?
+         AND c.id <> ?
+         AND ${vis.sql}
+       ORDER BY c.received_at DESC, c.id DESC
+       LIMIT 25`,
+      [
+        actor.organisationId,
+        windowStart,
+        windowEnd,
+        claimRow.source_pdf_filename,
+        Number(claimRow.source_pdf_size_bytes),
+        claimRow.id,
+        ...vis.params,
+      ],
+    );
+
+    for (const row of recentMatches) {
+      if (resultsById.size >= MAX_POSSIBLE_DUPLICATES) break;
+      if (resultsById.has(row.id)) continue;
+
+      const candidateIncidentDate = normalizeDateOnly(row.incident_date);
+      if (currentIncidentDate && candidateIncidentDate && currentIncidentDate !== candidateIncidentDate) {
+        continue;
+      }
+      if (claimRow.policy_id && row.policy_id && claimRow.policy_id !== row.policy_id) {
+        continue;
+      }
+
+      const receivedAt =
+        row.received_at instanceof Date ? row.received_at.toISOString() : new Date(row.received_at).toISOString();
+      resultsById.set(row.id, {
+        id: row.id,
+        claimReference: row.claim_reference,
+        status: row.status,
+        receivedAt,
+        incidentDate: candidateIncidentDate,
+        amountClaimed: row.amount_claimed !== null ? String(row.amount_claimed) : null,
+        policyNumber: row.p_policy_number ?? row.policy_number_value ?? null,
+        matchReason: 'RECENT_IDENTICAL_PDF',
+      });
+    }
+  }
+
+  return Array.from(resultsById.values());
+}
+
 async function fetchClaimDetailForActor(
   executor: Pool | PoolConnection,
   claimId: string,
@@ -396,7 +555,10 @@ async function fetchClaimDetailForActor(
     [actor.organisationId, claimRow.id],
   );
 
-  const activeViewers = await getActiveViewers(claimRow.id);
+  const [activeViewers, possibleDuplicates] = await Promise.all([
+    getActiveViewers(claimRow.id),
+    findPossibleDuplicateClaims(executor, claimRow, actor),
+  ]);
 
   return toClaimDetailDto(claimRow, actor.role, {
     historyRows,
@@ -406,6 +568,7 @@ async function fetchClaimDetailForActor(
     commentRows,
     commentMentionRows,
     activeViewers,
+    possibleDuplicates,
   });
 }
 

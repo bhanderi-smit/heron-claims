@@ -555,4 +555,76 @@ describe('M3.1 + M3.2 Integration — Multipart S3 Upload, Live BullMQ pdfjs-dis
     });
     expect(adjDecided.status).toBe(200);
   });
+
+  it('flags possible duplicate claims as a soft non-blocking warning while respecting tenant and Adjuster visibility', async () => {
+    const pool = getDbPool();
+    const s1 = resolveSamplePdf('sample-1.pdf');
+
+    // Upload the exact same sample-1.pdf twice in Org 1 -> BOTH MUST succeed (soft warning, never hard-blocked)
+    const upA = await uploadClaimThroughNginx(org1HandlerToken, s1, 'sample-1.pdf');
+    expect(upA.status).toBe(201);
+    const bodyA = (await upA.json()) as { claim: ClaimSummaryDto };
+    createdClaimIds.push(bodyA.claim.id);
+
+    const upB = await uploadClaimThroughNginx(org1HandlerToken, s1, 'sample-1.pdf');
+    expect(upB.status).toBe(201);
+    const bodyB = (await upB.json()) as { claim: ClaimSummaryDto };
+    createdClaimIds.push(bodyB.claim.id);
+
+    // Upload the same sample-1.pdf in Org 2 -> must never leak into Org 1's possibleDuplicates
+    const upOrg2 = await uploadClaimThroughNginx(org2AdminToken, s1, 'sample-1.pdf');
+    expect(upOrg2.status).toBe(201);
+    const bodyOrg2 = (await upOrg2.json()) as { claim: ClaimSummaryDto };
+    createdClaimIds.push(bodyOrg2.claim.id);
+
+    const [keyRows] = await pool.execute<S3KeyRow[]>(
+      `SELECT source_pdf_s3_key FROM claims WHERE id IN (?, ?, ?)`,
+      [bodyA.claim.id, bodyB.claim.id, bodyOrg2.claim.id],
+    );
+    for (const r of keyRows) {
+      createdS3Keys.push(r.source_pdf_s3_key);
+    }
+
+    const [detailA, detailB, detailOrg2] = await Promise.all([
+      waitForExtractionTerminalState(org1HandlerToken, bodyA.claim.id),
+      waitForExtractionTerminalState(org1HandlerToken, bodyB.claim.id),
+      waitForExtractionTerminalState(org2AdminToken, bodyOrg2.claim.id),
+    ]);
+
+    expect(detailA.extractionStatus).toBe('COMPLETED');
+    expect(detailB.extractionStatus).toBe('COMPLETED');
+    expect(detailOrg2.extractionStatus).toBe('COMPLETED');
+
+    // Handler sees sibling duplicate in Org 1 (never Org 2, never self)
+    const dupIdsForB = detailB.possibleDuplicates.map((d) => d.id);
+    expect(dupIdsForB).toContain(bodyA.claim.id);
+    expect(dupIdsForB).not.toContain(bodyB.claim.id);
+    expect(dupIdsForB).not.toContain(bodyOrg2.claim.id);
+    const matchA = detailB.possibleDuplicates.find((d) => d.id === bodyA.claim.id)!;
+    expect(matchA.matchReason).toBe('POLICY_INCIDENT_AMOUNT');
+    expect(matchA.claimReference).toBe(bodyA.claim.claimReference);
+
+    // Org 2's single upload has zero Org 1 duplicates
+    expect(detailOrg2.possibleDuplicates.map((d) => d.id)).not.toContain(bodyA.claim.id);
+    expect(detailOrg2.possibleDuplicates.map((d) => d.id)).not.toContain(bodyB.claim.id);
+
+    // Adjuster visibility: promote claim B to IN_ASSESSMENT while claim A remains REPORTED -> Adjuster must NOT see hidden REPORTED claim A in possibleDuplicates
+    await pool.execute(
+      `UPDATE claims
+       SET status = 'IN_ASSESSMENT',
+           acknowledged_at = ?,
+           acknowledged_by_user_id = ?,
+           approver_group_type = 'ALL_ADJUSTERS',
+           required_approvals_count = 1,
+           assessment_cycle = 1
+       WHERE id = ? AND organisation_id = ?`,
+      [new Date(), org1HandlerId, bodyB.claim.id, org1Id],
+    );
+    const adjRes = await fetch(`${NGINX_BASE_URL}/api/v1/claims/${bodyB.claim.id}`, {
+      headers: { Authorization: `Bearer ${org1AdjusterToken}` },
+    });
+    expect(adjRes.status).toBe(200);
+    const adjBody = (await adjRes.json()) as { claim: ClaimDetailDto };
+    expect(adjBody.claim.possibleDuplicates.map((d) => d.id)).not.toContain(bodyA.claim.id);
+  }, 25000);
 });

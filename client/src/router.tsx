@@ -1,4 +1,4 @@
-import { createBrowserRouter } from 'react-router';
+import { createBrowserRouter, Navigate } from 'react-router';
 import { HomeView } from './App';
 import { AppShell } from './components/AppShell';
 import { RequireAuth, RequireRole } from './components/RouteGuards';
@@ -110,7 +110,7 @@ export const router = createBrowserRouter([
       },
       {
         path: '*',
-        element: <HomeView />,
+        element: <Navigate to="/" replace />,
       },
     ],
   },
