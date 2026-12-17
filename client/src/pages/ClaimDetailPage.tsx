@@ -327,6 +327,8 @@ export function ClaimDetailPage() {
     );
   }
 
+  const isExtracting =
+    claim.extractionStatus === 'PENDING' || claim.extractionStatus === 'PROCESSING';
   const hasNoEmbeddedText = claim.extractedFields?.warnings.includes('NO_EMBEDDED_TEXT') ?? false;
   const activePolicyCard = selectedPolicyId
     ? (selectedPolicyPreview ?? (claim.policy?.id === selectedPolicyId ? claim.policy : null))
@@ -356,8 +358,23 @@ export function ClaimDetailPage() {
               {CLAIM_STATUS_LABELS[claim.status]}
             </span>
             <span
-              className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-semibold ${EXTRACTION_STATUS_STYLES[claim.extractionStatus]}`}
+              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-semibold ${EXTRACTION_STATUS_STYLES[claim.extractionStatus]}`}
             >
+              {isExtracting && (
+                <svg
+                  className="h-3 w-3 shrink-0 animate-spin"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                  <path
+                    className="opacity-75"
+                    fill="currentColor"
+                    d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"
+                  />
+                </svg>
+              )}
               {EXTRACTION_STATUS_LABELS[claim.extractionStatus]}
             </span>
             <span
@@ -419,11 +436,24 @@ export function ClaimDetailPage() {
       )}
 
       {/* Extraction Status Banners */}
-      {(claim.extractionStatus === 'PENDING' || claim.extractionStatus === 'PROCESSING') && (
+      {isExtracting && (
         <div
           role="status"
-          className="flex items-center justify-between gap-4 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900"
+          className="flex items-center gap-3 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900"
         >
+          <svg
+            className="h-4 w-4 shrink-0 animate-spin text-blue-700"
+            viewBox="0 0 24 24"
+            fill="none"
+            aria-hidden="true"
+          >
+            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+            <path
+              className="opacity-75"
+              fill="currentColor"
+              d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"
+            />
+          </svg>
           <span>
             Local PDF extraction is currently{' '}
             <strong>{claim.extractionStatus === 'PENDING' ? 'queued' : 'running'}</strong>. Extracted fields and
@@ -936,6 +966,62 @@ export function ClaimDetailPage() {
               </div>
             )}
 
+            {isExtracting ? (
+              <div role="status" aria-live="polite" className="space-y-5 py-2">
+                <div className="flex items-center gap-3 rounded-lg border border-blue-100 bg-blue-50/70 px-4 py-3">
+                  <svg
+                    className="h-5 w-5 shrink-0 animate-spin text-blue-700"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    aria-hidden="true"
+                  >
+                    <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                    <path
+                      className="opacity-75"
+                      fill="currentColor"
+                      d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"
+                    />
+                  </svg>
+                  <div>
+                    <p className="text-sm font-semibold text-blue-950">
+                      {claim.extractionStatus === 'PENDING'
+                        ? 'Queued for PDF text extraction…'
+                        : 'Extracting claim details from PDF…'}
+                    </p>
+                    <p className="text-xs text-blue-800">
+                      Fields and confidence scores will populate automatically once reading completes.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid animate-pulse grid-cols-1 gap-4 sm:grid-cols-2" aria-hidden="true">
+                  <div className="space-y-2">
+                    <div className="h-3.5 w-32 rounded bg-slate-200" />
+                    <div className="h-9 w-full rounded-lg bg-slate-100" />
+                  </div>
+                  <div className="space-y-2">
+                    <div className="h-3.5 w-28 rounded bg-slate-200" />
+                    <div className="h-9 w-full rounded-lg bg-slate-100" />
+                  </div>
+                  <div className="space-y-2">
+                    <div className="h-3.5 w-24 rounded bg-slate-200" />
+                    <div className="h-9 w-full rounded-lg bg-slate-100" />
+                  </div>
+                  <div className="space-y-2">
+                    <div className="h-3.5 w-24 rounded bg-slate-200" />
+                    <div className="h-9 w-full rounded-lg bg-slate-100" />
+                  </div>
+                  <div className="space-y-2 sm:col-span-2">
+                    <div className="h-3.5 w-32 rounded bg-slate-200" />
+                    <div className="h-9 w-full rounded-lg bg-slate-100" />
+                  </div>
+                  <div className="space-y-2 sm:col-span-2">
+                    <div className="h-3.5 w-36 rounded bg-slate-200" />
+                    <div className="h-24 w-full rounded-lg bg-slate-100" />
+                  </div>
+                </div>
+              </div>
+            ) : (
             <form
               onSubmit={(e) =>
                 void handleSubmit((values) => {
@@ -1131,6 +1217,7 @@ export function ClaimDetailPage() {
                 </div>
               )}
             </form>
+            )}
           </div>
 
           {/* Recent Activity Preview with jump to History tab */}
