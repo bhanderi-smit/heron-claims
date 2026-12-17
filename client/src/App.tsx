@@ -1,95 +1,5 @@
-import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router';
-import { getApiBaseUrl } from './config';
 import { useAuth } from './context/AuthContext';
-
-interface HealthReadyResponse {
-  status: string;
-  instanceId: string;
-  checks: {
-    mysql: 'ok' | 'error';
-    redis: 'ok' | 'error';
-    s3: 'ok' | 'error';
-  };
-}
-
-async function fetchReadiness(): Promise<HealthReadyResponse> {
-  const res = await fetch(`${getApiBaseUrl()}/health/ready`);
-  if (!res.ok) {
-    throw new Error(`Readiness probe returned HTTP ${res.status}`);
-  }
-  return (await res.json()) as HealthReadyResponse;
-}
-
-function StatusBadge({ value }: { value: string }) {
-  const isOk = value === 'ok' || value === 'ready';
-  return (
-    <span
-      className={`inline-flex w-fit items-center rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-        isOk ? 'bg-emerald-100 text-emerald-800' : 'bg-red-100 text-red-800'
-      }`}
-    >
-      {value}
-    </span>
-  );
-}
-
-export function StatusCard() {
-  const { data, isLoading, error, refetch, isFetching } = useQuery({
-    queryKey: ['health', 'ready'],
-    queryFn: fetchReadiness,
-  });
-
-  return (
-    <section
-      className="rounded-xl border border-slate-200 bg-white p-6 shadow-2xs"
-      aria-label="Platform Readiness"
-    >
-      <div className="mb-4 flex items-center justify-between gap-4">
-        <h2 className="text-lg font-semibold text-slate-900">Platform Readiness</h2>
-        <button
-          type="button"
-          className="cursor-pointer rounded-md bg-slate-900 px-3.5 py-1.5 text-sm font-medium text-white transition hover:bg-slate-800 disabled:cursor-default disabled:opacity-60"
-          onClick={() => void refetch()}
-          disabled={isFetching}
-        >
-          {isFetching ? 'Checking…' : 'Refresh'}
-        </button>
-      </div>
-
-      {isLoading && <p className="text-sm text-slate-500">Checking backend readiness…</p>}
-      {error && (
-        <p className="text-sm font-medium text-red-700" role="alert">
-          {error instanceof Error ? error.message : 'Unable to reach backend'}
-        </p>
-      )}
-      {data && (
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-          <div className="flex flex-col gap-1.5 rounded-lg border border-slate-200 bg-slate-50/60 p-3">
-            <span className="text-[11px] font-medium tracking-wider text-slate-500 uppercase">Status</span>
-            <StatusBadge value={data.status} />
-          </div>
-          <div className="flex flex-col gap-1.5 rounded-lg border border-slate-200 bg-slate-50/60 p-3">
-            <span className="text-[11px] font-medium tracking-wider text-slate-500 uppercase">API Instance</span>
-            <code className="text-sm font-semibold text-slate-800">{data.instanceId}</code>
-          </div>
-          <div className="flex flex-col gap-1.5 rounded-lg border border-slate-200 bg-slate-50/60 p-3">
-            <span className="text-[11px] font-medium tracking-wider text-slate-500 uppercase">MySQL 8.4</span>
-            <StatusBadge value={data.checks.mysql} />
-          </div>
-          <div className="flex flex-col gap-1.5 rounded-lg border border-slate-200 bg-slate-50/60 p-3">
-            <span className="text-[11px] font-medium tracking-wider text-slate-500 uppercase">Redis 8</span>
-            <StatusBadge value={data.checks.redis} />
-          </div>
-          <div className="flex flex-col gap-1.5 rounded-lg border border-slate-200 bg-slate-50/60 p-3">
-            <span className="text-[11px] font-medium tracking-wider text-slate-500 uppercase">S3 Storage</span>
-            <StatusBadge value={data.checks.s3} />
-          </div>
-        </div>
-      )}
-    </section>
-  );
-}
 
 export function HomeView() {
   const { user, organisation } = useAuth();
@@ -212,8 +122,6 @@ export function HomeView() {
           </>
         )}
       </div>
-
-      <StatusCard />
     </div>
   );
 }
