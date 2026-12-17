@@ -84,6 +84,12 @@ export function AppShell() {
           active: location.pathname.startsWith('/admin/approval-rules'),
         },
         {
+          to: '/admin/extraction-failures',
+          label: 'Extraction Failures',
+          description: 'Failed PDF reads & manual re-queue',
+          active: location.pathname.startsWith('/admin/extraction-failures'),
+        },
+        {
           to: '/admin/audit-logs',
           label: 'Audit Logs',
           description: 'Organisation-wide activity & attribution',

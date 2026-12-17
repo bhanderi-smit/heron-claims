@@ -49,6 +49,7 @@ const envSchema = z.object({
 
   PUBLIC_API_RATE_LIMIT_PER_MIN: z.coerce.number().int().min(1).default(120),
   WEBHOOK_ALLOW_PRIVATE_NETWORKS: booleanString,
+  METRICS_AUTH_TOKEN: z.string().default(''),
 });
 
 export type AppEnv = z.infer<typeof envSchema>;

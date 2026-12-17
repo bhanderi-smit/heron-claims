@@ -3,7 +3,21 @@ import { getEnv } from '../config/env.js';
 import { closeDbPool, getDbPool } from '../infra/db.js';
 import { checkReadiness } from '../infra/health.js';
 import { closeMailer } from '../infra/mailer.js';
-import { closeQueues, registerOverdueScanRepeatableJob } from '../infra/queues.js';
+import {
+  attachWorkerMetrics,
+  getMetricsPayload,
+  initMetrics,
+  isMetricsRequestAuthorized,
+} from '../infra/metrics.js';
+import {
+  closeQueues,
+  CSV_EXPORT_QUEUE,
+  EMAIL_NOTIFICATION_QUEUE,
+  OVERDUE_DEADLINE_SCAN_QUEUE,
+  PDF_EXTRACTION_QUEUE,
+  registerOverdueScanRepeatableJob,
+  WEBHOOK_DELIVERY_QUEUE,
+} from '../infra/queues.js';
 import { closeRedisClient, getRedisClient } from '../infra/redis.js';
 import { closeS3Client, getS3Client } from '../infra/s3.js';
 import { closeRealtimeEmitter } from '../realtime/events.js';
@@ -15,16 +29,23 @@ import { createWebhookDeliveryWorker } from './webhookDeliveryWorker.js';
 
 const env = getEnv();
 
-// Initialize backing clients and BullMQ consumers
+// Initialize backing clients, metrics registry, and BullMQ consumers
 getDbPool();
 getRedisClient();
 getS3Client();
+initMetrics('worker');
 
 const pdfExtractionWorker = createPdfExtractionWorker(env.INSTANCE_ID);
 const emailNotificationWorker = createEmailNotificationWorker(env.INSTANCE_ID);
 const overdueDeadlineWorker = createOverdueDeadlineWorker(env.INSTANCE_ID);
 const webhookDeliveryWorker = createWebhookDeliveryWorker(env.INSTANCE_ID);
 const csvExportWorker = createCsvExportWorker(env.INSTANCE_ID);
+
+attachWorkerMetrics(pdfExtractionWorker, PDF_EXTRACTION_QUEUE);
+attachWorkerMetrics(emailNotificationWorker, EMAIL_NOTIFICATION_QUEUE);
+attachWorkerMetrics(overdueDeadlineWorker, OVERDUE_DEADLINE_SCAN_QUEUE);
+attachWorkerMetrics(webhookDeliveryWorker, WEBHOOK_DELIVERY_QUEUE);
+attachWorkerMetrics(csvExportWorker, CSV_EXPORT_QUEUE);
 
 void registerOverdueScanRepeatableJob()
   .then(() => {
@@ -59,6 +80,34 @@ const healthServer = http.createServer((req, res) => {
             status: 'not_ready',
             instanceId: env.INSTANCE_ID,
             checks: { mysql: 'error', redis: 'error', s3: 'error' },
+          }),
+        );
+      });
+    return;
+  }
+
+  if (req.method === 'GET' && req.url === '/metrics') {
+    if (!isMetricsRequestAuthorized(req.headers.authorization)) {
+      res.statusCode = 401;
+      res.end(
+        JSON.stringify({
+          error: { code: 'UNAUTHORIZED', message: 'Valid Bearer metrics token required' },
+        }),
+      );
+      return;
+    }
+    void getMetricsPayload('worker')
+      .then(({ contentType, body }) => {
+        res.setHeader('Content-Type', contentType);
+        res.setHeader('Cache-Control', 'no-store');
+        res.statusCode = 200;
+        res.end(body);
+      })
+      .catch(() => {
+        res.statusCode = 500;
+        res.end(
+          JSON.stringify({
+            error: { code: 'METRICS_ERROR', message: 'Failed to collect worker metrics' },
           }),
         );
       });

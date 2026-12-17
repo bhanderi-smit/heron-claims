@@ -2,12 +2,18 @@ import { Router, type Request, type Response } from 'express';
 import type { RowDataPacket } from 'mysql2/promise';
 import { getEnv } from '../../config/env.js';
 import { generateWebhookSecret } from '../../domain/apiKeyUtils.js';
-import type { WebhookEvent } from '../../domain/enums.js';
-import { createWebhookSchema, updateWebhookSchema } from '../../domain/schemas.js';
+import { decodeTimestampIdCursor, encodeTimestampIdCursor } from '../../domain/cursor.js';
+import type { WebhookDeliveryStatus, WebhookEvent } from '../../domain/enums.js';
+import {
+  createWebhookSchema,
+  listWebhookDeliveriesQuerySchema,
+  updateWebhookSchema,
+} from '../../domain/schemas.js';
 import { SsrfValidationError, validateWebhookUrl } from '../../domain/ssrf.js';
 import { generateUuidV7 } from '../../domain/uuid.js';
 import { getDbPool } from '../../infra/db.js';
-import { badRequest, notFound } from '../errors.js';
+import { enqueueWebhookDeliveryJob } from '../../infra/queues.js';
+import { badRequest, notFound, unprocessableEntity } from '../errors.js';
 import { requireAuth, requireRoles } from '../middleware/auth.js';
 import { writeAuditLog } from '../services/audit.js';
 
@@ -48,6 +54,93 @@ function parseEvents(raw: string | WebhookEvent[]): WebhookEvent[] {
   } catch {
     return [];
   }
+}
+
+interface WebhookDeliveryRow extends RowDataPacket {
+  id: string;
+  organisation_id: string;
+  webhook_id: string;
+  event_type: string;
+  payload_json: string | Record<string, unknown>;
+  attempt_count: number;
+  status: WebhookDeliveryStatus;
+  last_http_status: number | null;
+  last_error: string | null;
+  next_retry_at: Date | string | null;
+  delivered_at: Date | string | null;
+  created_at: Date | string;
+}
+
+export interface WebhookDeliveryDto {
+  id: string;
+  webhookId: string;
+  eventType: string;
+  status: WebhookDeliveryStatus;
+  attemptCount: number;
+  lastHttpStatus: number | null;
+  lastError: string | null;
+  nextRetryAt: string | null;
+  deliveredAt: string | null;
+  createdAt: string;
+  payload: Record<string, unknown>;
+}
+
+const SENSITIVE_PAYLOAD_KEYS = new Set(['policyholderDob', 'policyholder_dob']);
+
+/**
+ * Recursively strips any policyholder DOB keys from webhook payloads (defense in depth — E1).
+ */
+export function sanitizeWebhookPayload(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeWebhookPayload(item));
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (SENSITIVE_PAYLOAD_KEYS.has(k)) {
+        continue;
+      }
+      out[k] = sanitizeWebhookPayload(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function parseSanitizedPayload(raw: string | Record<string, unknown>): Record<string, unknown> {
+  let parsed: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return {};
+    }
+  }
+  const sanitized = sanitizeWebhookPayload(parsed);
+  return sanitized !== null && typeof sanitized === 'object' && !Array.isArray(sanitized)
+    ? (sanitized as Record<string, unknown>)
+    : {};
+}
+
+function toNullableIso(val: Date | string | null): string | null {
+  if (val === null || val === undefined) return null;
+  return toIso(val);
+}
+
+function toWebhookDeliveryDto(row: WebhookDeliveryRow): WebhookDeliveryDto {
+  return {
+    id: row.id,
+    webhookId: row.webhook_id,
+    eventType: row.event_type,
+    status: row.status,
+    attemptCount: Number(row.attempt_count),
+    lastHttpStatus: row.last_http_status !== null ? Number(row.last_http_status) : null,
+    lastError: row.last_error ?? null,
+    nextRetryAt: toNullableIso(row.next_retry_at),
+    deliveredAt: toNullableIso(row.delivered_at),
+    createdAt: toIso(row.created_at),
+    payload: parseSanitizedPayload(row.payload_json),
+  };
 }
 
 function toWebhookDto(row: WebhookRow): WebhookDto {
@@ -293,6 +386,211 @@ export function createWebhooksRouter(): Router {
     } finally {
       conn.release();
     }
+  });
+
+  // GET /api/v1/webhooks/:id/deliveries?status=&eventType=&cursor=&limit=
+  router.get('/:id/deliveries', async (req: Request, res: Response) => {
+    const auth = req.auth!;
+    const webhookId = String(req.params.id ?? '');
+    const query = listWebhookDeliveriesQuerySchema.parse(req.query);
+    const pool = getDbPool();
+
+    // Strict tenant boundary: cross-org or nonexistent webhook returns 404
+    const [whRows] = await pool.execute<RowDataPacket[]>(
+      `SELECT id FROM webhooks WHERE id = ? AND organisation_id = ? LIMIT 1`,
+      [webhookId, auth.organisationId],
+    );
+    if (!whRows[0]) {
+      throw notFound('WEBHOOK_NOT_FOUND', 'Webhook not found');
+    }
+
+    const conditions: string[] = ['wd.webhook_id = ?', 'wd.organisation_id = ?'];
+    const params: Array<string | number | Date> = [webhookId, auth.organisationId];
+
+    if (query.status !== undefined) {
+      conditions.push('wd.status = ?');
+      params.push(query.status);
+    }
+
+    if (query.eventType !== undefined) {
+      conditions.push('wd.event_type = ?');
+      params.push(query.eventType);
+    }
+
+    if (query.cursor !== undefined) {
+      const decoded = decodeTimestampIdCursor(query.cursor);
+      if (!decoded) {
+        throw badRequest('INVALID_CURSOR', 'Invalid pagination cursor');
+      }
+      conditions.push('(wd.created_at < ? OR (wd.created_at = ? AND wd.id < ?))');
+      params.push(decoded.timestamp, decoded.timestamp, decoded.id);
+    }
+
+    const fetchLimit = query.limit + 1;
+
+    const [rows] = await pool.execute<WebhookDeliveryRow[]>(
+      `SELECT
+         wd.id, wd.organisation_id, wd.webhook_id, wd.event_type, wd.payload_json,
+         wd.attempt_count, wd.status, wd.last_http_status, wd.last_error,
+         wd.next_retry_at, wd.delivered_at, wd.created_at
+       FROM webhook_deliveries wd
+       WHERE ${conditions.join(' AND ')}
+       ORDER BY wd.created_at DESC, wd.id DESC
+       LIMIT ${fetchLimit}`,
+      params,
+    );
+
+    const hasMore = rows.length > query.limit;
+    const pageRows = hasMore ? rows.slice(0, query.limit) : rows;
+    const lastRow = pageRows[pageRows.length - 1];
+    const nextCursor =
+      hasMore && lastRow ? encodeTimestampIdCursor(lastRow.created_at, lastRow.id) : null;
+
+    res.status(200).json({
+      data: pageRows.map(toWebhookDeliveryDto),
+      nextCursor,
+      hasMore,
+    });
+  });
+
+  // POST /api/v1/webhooks/:id/deliveries/:deliveryId/replay — Create fresh replay delivery & enqueue
+  router.post('/:id/deliveries/:deliveryId/replay', async (req: Request, res: Response) => {
+    const auth = req.auth!;
+    const webhookId = String(req.params.id ?? '');
+    const deliveryId = String(req.params.deliveryId ?? '');
+    const pool = getDbPool();
+
+    const [whRows] = await pool.execute<WebhookRow[]>(
+      `SELECT
+         w.id, w.organisation_id, w.url, w.events_json, w.is_active,
+         w.created_by_user_id, NULL AS created_by_user_name,
+         w.created_at, w.updated_at
+       FROM webhooks w
+       WHERE w.id = ? AND w.organisation_id = ?
+       LIMIT 1`,
+      [webhookId, auth.organisationId],
+    );
+
+    const webhook = whRows[0];
+    if (!webhook) {
+      throw notFound('WEBHOOK_NOT_FOUND', 'Webhook not found');
+    }
+
+    if (!Boolean(webhook.is_active)) {
+      throw unprocessableEntity(
+        'WEBHOOK_INACTIVE',
+        'Webhook is currently paused. Enable it before replaying deliveries.',
+      );
+    }
+
+    // E12: Re-validate target URL against current SSRF policy before creating replay delivery
+    await assertSafeWebhookUrl(webhook.url);
+
+    const [origRows] = await pool.execute<WebhookDeliveryRow[]>(
+      `SELECT
+         wd.id, wd.organisation_id, wd.webhook_id, wd.event_type, wd.payload_json,
+         wd.attempt_count, wd.status, wd.last_http_status, wd.last_error,
+         wd.next_retry_at, wd.delivered_at, wd.created_at
+       FROM webhook_deliveries wd
+       WHERE wd.id = ? AND wd.webhook_id = ? AND wd.organisation_id = ?
+       LIMIT 1`,
+      [deliveryId, webhook.id, auth.organisationId],
+    );
+
+    const original = origRows[0];
+    if (!original) {
+      throw notFound('WEBHOOK_DELIVERY_NOT_FOUND', 'Webhook delivery not found');
+    }
+
+    const newDeliveryId = generateUuidV7();
+    const now = new Date();
+    const originalPayload = parseSanitizedPayload(original.payload_json);
+    const replayPayload: Record<string, unknown> = {
+      ...originalPayload,
+      id: newDeliveryId,
+      event: original.event_type,
+      organisationId: auth.organisationId,
+      replayedFromDeliveryId: original.id,
+      replayedAt: now.toISOString(),
+    };
+
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      await conn.execute(
+        `INSERT INTO webhook_deliveries (
+           id, organisation_id, webhook_id, event_type, payload_json,
+           attempt_count, status, created_at
+         ) VALUES (?, ?, ?, ?, ?, 0, 'PENDING', ?)`,
+        [
+          newDeliveryId,
+          auth.organisationId,
+          webhook.id,
+          original.event_type,
+          JSON.stringify(replayPayload),
+          now,
+        ],
+      );
+
+      await writeAuditLog(conn, {
+        organisationId: auth.organisationId,
+        entityType: 'WEBHOOK',
+        entityId: webhook.id,
+        action: 'WEBHOOK_DELIVERY_REPLAYED',
+        actorType: 'USER',
+        actorUserId: auth.userId,
+        changes: {
+          before: null,
+          after: {
+            originalDeliveryId: original.id,
+            replayedDeliveryId: newDeliveryId,
+            eventType: original.event_type,
+          },
+        },
+      });
+
+      await conn.commit();
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+
+    try {
+      await enqueueWebhookDeliveryJob({
+        deliveryId: newDeliveryId,
+        webhookId: webhook.id,
+        organisationId: auth.organisationId,
+        eventType: original.event_type,
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message.slice(0, 500) : 'Failed to enqueue webhook replay job';
+      await pool.execute(
+        `UPDATE webhook_deliveries
+         SET status = 'FAILED', last_error = ?
+         WHERE id = ? AND organisation_id = ?`,
+        [msg, newDeliveryId, auth.organisationId],
+      );
+      throw err;
+    }
+
+    const [createdRows] = await pool.execute<WebhookDeliveryRow[]>(
+      `SELECT
+         wd.id, wd.organisation_id, wd.webhook_id, wd.event_type, wd.payload_json,
+         wd.attempt_count, wd.status, wd.last_http_status, wd.last_error,
+         wd.next_retry_at, wd.delivered_at, wd.created_at
+       FROM webhook_deliveries wd
+       WHERE wd.id = ? AND wd.organisation_id = ?
+       LIMIT 1`,
+      [newDeliveryId, auth.organisationId],
+    );
+
+    res.status(202).json({
+      delivery: toWebhookDeliveryDto(createdRows[0]!),
+    });
   });
 
   // DELETE /api/v1/webhooks/:id — Tenant-scoped transactional delete (child deliveries first)

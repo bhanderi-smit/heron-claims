@@ -64,6 +64,7 @@ export function SocketProvider({ children }: { children: ReactNode }) {
         return;
       }
       void queryClient.invalidateQueries({ queryKey: ['claims'] });
+      void queryClient.invalidateQueries({ queryKey: ['extraction-failures'] });
       if (payload.claimId) {
         void queryClient.invalidateQueries({ queryKey: ['claim', payload.claimId] });
       }

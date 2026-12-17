@@ -166,7 +166,17 @@ export function HomeView() {
             >
               <div className="text-sm font-semibold text-slate-900">Webhooks</div>
               <p className="mt-1 text-xs text-slate-600">
-                Manage HMAC-signed outbound webhooks for status changes, approvals, and payments.
+                Manage HMAC-signed outbound webhooks, inspect delivery logs, and replay failed events.
+              </p>
+            </Link>
+
+            <Link
+              to="/admin/extraction-failures"
+              className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs transition hover:border-slate-300"
+            >
+              <div className="text-sm font-semibold text-slate-900">PDF Extraction Failures</div>
+              <p className="mt-1 text-xs text-slate-600">
+                Inspect failed local PDF extractions and re-queue documents for processing.
               </p>
             </Link>
 

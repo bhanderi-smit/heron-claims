@@ -256,6 +256,36 @@ export function ClaimDetailPage() {
     },
   });
 
+  const retryExtractionMutation = useMutation({
+    mutationFn: () => {
+      if (!claim) throw new Error('Claim not loaded');
+      return apiFetch<{ claim: ClaimDetailDto }>(`/api/v1/claims/${claim.id}/retry-extraction`, {
+        method: 'POST',
+        body: { expectedVersion: claim.version },
+      });
+    },
+    onSuccess: (res) => {
+      setSaveError(null);
+      setConflictClaim(null);
+      setSaveMessage('PDF extraction re-queued. Fields will update automatically when ready.');
+      queryClient.setQueryData(['claim', id], res);
+      hydrateFormFromClaim(res.claim);
+      void queryClient.invalidateQueries({ queryKey: ['claims'] });
+      void queryClient.invalidateQueries({ queryKey: ['extraction-failures'] });
+    },
+    onError: (err) => {
+      setSaveMessage(null);
+      if (err instanceof ApiError && err.status === 409 && err.code === 'VERSION_CONFLICT') {
+        if (err.currentClaim) {
+          setConflictClaim(err.currentClaim);
+          setSaveError(null);
+          return;
+        }
+      }
+      setSaveError(err instanceof ApiError ? err.message : 'Failed to retry PDF extraction.');
+    },
+  });
+
   const handleDownloadPdf = () => {
     if (!pdfBlobUrl || !claim) return;
     const link = document.createElement('a');
@@ -419,9 +449,24 @@ export function ClaimDetailPage() {
       )}
 
       {claim.extractionStatus === 'FAILED' && (
-        <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
-          <strong>Automatic extraction failed:</strong> {claim.extractionError ?? 'Unable to read PDF text.'} You can
-          still enter the claim details manually below.
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
+        >
+          <div>
+            <strong>Automatic extraction failed:</strong> {claim.extractionError ?? 'Unable to read PDF text.'} You
+            can still enter the claim details manually below.
+          </div>
+          {user?.role === 'ADMIN' && (
+            <button
+              type="button"
+              disabled={retryExtractionMutation.isPending}
+              onClick={() => retryExtractionMutation.mutate()}
+              className="cursor-pointer rounded-md bg-red-800 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-900 disabled:opacity-50"
+            >
+              {retryExtractionMutation.isPending ? 'Retrying…' : 'Retry Extraction'}
+            </button>
+          )}
         </div>
       )}
 

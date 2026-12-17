@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
+import { WebhookDeliveryLogPanel } from '../components/WebhookDeliveryLogPanel';
 import { useAuth } from '../context/AuthContext';
 import { ApiError, apiFetch } from '../lib/api';
 import { formatDateTimeInTz } from '../lib/claims';
@@ -40,6 +41,7 @@ export function WebhooksPage() {
   const [formError, setFormError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [expandedWebhookId, setExpandedWebhookId] = useState<string | null>(null);
 
   const [revealedSecret, setRevealedSecret] = useState<{
     webhook: WebhookDto;
@@ -131,9 +133,12 @@ export function WebhooksPage() {
       apiFetch<{ deleted: boolean }>(`/api/v1/webhooks/${id}`, {
         method: 'DELETE',
       }),
-    onSuccess: () => {
+    onSuccess: (_res, deletedId) => {
       setActionError(null);
       setConfirmDeleteId(null);
+      if (expandedWebhookId === deletedId) {
+        setExpandedWebhookId(null);
+      }
       void queryClient.invalidateQueries({ queryKey: ['webhooks'] });
     },
     onError: (err) => {
@@ -236,95 +241,119 @@ export function WebhooksPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {webhooks.map((wh) => (
-                <tr key={wh.id} className="hover:bg-slate-50/70">
-                  <td className="px-4 py-3">
-                    <div className="max-w-md break-all font-mono text-xs font-medium text-slate-900">
-                      {wh.url}
-                    </div>
-                    <div className="mt-0.5 font-mono text-[11px] text-slate-400">
-                      Secret: {wh.secretHint}
-                    </div>
-                  </td>
-                  <td className="px-4 py-3">
-                    <div className="flex flex-wrap gap-1.5">
-                      {wh.events.map((ev) => (
-                        <span
-                          key={ev}
-                          className="inline-flex rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-700"
-                        >
-                          {ev}
-                        </span>
-                      ))}
-                    </div>
-                  </td>
-                  <td className="px-4 py-3">
-                    {wh.isActive ? (
-                      <span className="inline-flex rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-800">
-                        Active
-                      </span>
-                    ) : (
-                      <span className="inline-flex rounded-full bg-slate-200 px-2.5 py-0.5 text-xs font-semibold text-slate-700">
-                        Paused
-                      </span>
-                    )}
-                  </td>
-                  <td className="px-4 py-3 text-xs text-slate-600">
-                    <div>{formatDateTimeInTz(wh.createdAt, displayTz)}</div>
-                    {wh.createdByUserName && (
-                      <div className="text-[11px] text-slate-400">by {wh.createdByUserName}</div>
-                    )}
-                  </td>
-                  <td className="px-4 py-3 text-right">
-                    <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateMutation.mutate({ id: wh.id, isActive: !wh.isActive })
-                        }
-                        disabled={updateMutation.isPending}
-                        className="cursor-pointer rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                      >
-                        {wh.isActive ? 'Pause' : 'Enable'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openEditModal(wh)}
-                        className="cursor-pointer rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                      >
-                        Edit
-                      </button>
-                      {confirmDeleteId === wh.id ? (
-                        <>
+              {webhooks.map((wh) => {
+                const isDeliveriesOpen = expandedWebhookId === wh.id;
+                return (
+                  <Fragment key={wh.id}>
+                    <tr className="hover:bg-slate-50/70">
+                      <td className="px-4 py-3">
+                        <div className="max-w-md break-all font-mono text-xs font-medium text-slate-900">
+                          {wh.url}
+                        </div>
+                        <div className="mt-0.5 font-mono text-[11px] text-slate-400">
+                          Secret: {wh.secretHint}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="flex flex-wrap gap-1.5">
+                          {wh.events.map((ev) => (
+                            <span
+                              key={ev}
+                              className="inline-flex rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-700"
+                            >
+                              {ev}
+                            </span>
+                          ))}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3">
+                        {wh.isActive ? (
+                          <span className="inline-flex rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-800">
+                            Active
+                          </span>
+                        ) : (
+                          <span className="inline-flex rounded-full bg-slate-200 px-2.5 py-0.5 text-xs font-semibold text-slate-700">
+                            Paused
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-600">
+                        <div>{formatDateTimeInTz(wh.createdAt, displayTz)}</div>
+                        {wh.createdByUserName && (
+                          <div className="text-[11px] text-slate-400">by {wh.createdByUserName}</div>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
                           <button
                             type="button"
-                            disabled={deleteMutation.isPending}
-                            onClick={() => deleteMutation.mutate(wh.id)}
-                            className="cursor-pointer rounded-md bg-rose-700 px-2.5 py-1 text-xs font-semibold text-white hover:bg-rose-800"
+                            aria-expanded={isDeliveriesOpen}
+                            onClick={() => setExpandedWebhookId(isDeliveriesOpen ? null : wh.id)}
+                            className={`cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition ${
+                              isDeliveriesOpen
+                                ? 'border-indigo-300 bg-indigo-50 text-indigo-800'
+                                : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                            }`}
                           >
-                            Confirm
+                            {isDeliveriesOpen ? 'Hide Deliveries' : 'Deliveries'}
                           </button>
                           <button
                             type="button"
-                            onClick={() => setConfirmDeleteId(null)}
-                            className="cursor-pointer rounded-md border border-slate-300 px-2 py-1 text-xs text-slate-600 hover:bg-slate-50"
+                            onClick={() =>
+                              updateMutation.mutate({ id: wh.id, isActive: !wh.isActive })
+                            }
+                            disabled={updateMutation.isPending}
+                            className="cursor-pointer rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
                           >
-                            Cancel
+                            {wh.isActive ? 'Pause' : 'Enable'}
                           </button>
-                        </>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(wh.id)}
-                          className="cursor-pointer rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100"
-                        >
-                          Delete
-                        </button>
-                      )}
-                    </div>
-                  </td>
-                </tr>
-              ))}
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(wh)}
+                            className="cursor-pointer rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                          >
+                            Edit
+                          </button>
+                          {confirmDeleteId === wh.id ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={deleteMutation.isPending}
+                                onClick={() => deleteMutation.mutate(wh.id)}
+                                className="cursor-pointer rounded-md bg-rose-700 px-2.5 py-1 text-xs font-semibold text-white hover:bg-rose-800"
+                              >
+                                Confirm
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="cursor-pointer rounded-md border border-slate-300 px-2 py-1 text-xs text-slate-600 hover:bg-slate-50"
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(wh.id)}
+                              className="cursor-pointer rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                            >
+                              Delete
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                    {isDeliveriesOpen && (
+                      <tr>
+                        <td colSpan={5} className="border-t border-slate-200 p-0">
+                          <WebhookDeliveryLogPanel webhook={wh} displayTz={displayTz} />
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                );
+              })}
             </tbody>
           </table>
         </div>

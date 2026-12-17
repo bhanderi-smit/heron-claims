@@ -7,6 +7,7 @@ import { ApprovalRulesPage } from './pages/ApprovalRulesPage';
 import { AuditLogsPage } from './pages/AuditLogsPage';
 import { ClaimDetailPage } from './pages/ClaimDetailPage';
 import { ClaimsListPage } from './pages/ClaimsListPage';
+import { ExtractionFailuresPage } from './pages/ExtractionFailuresPage';
 import { LoginPage } from './pages/LoginPage';
 import { OrgSettingsPage } from './pages/OrgSettingsPage';
 import { PoliciesPage } from './pages/PoliciesPage';
@@ -72,6 +73,14 @@ export const router = createBrowserRouter([
         element: (
           <RequireRole roles={['ADMIN']}>
             <WebhooksPage />
+          </RequireRole>
+        ),
+      },
+      {
+        path: 'admin/extraction-failures',
+        element: (
+          <RequireRole roles={['ADMIN']}>
+            <ExtractionFailuresPage />
           </RequireRole>
         ),
       },

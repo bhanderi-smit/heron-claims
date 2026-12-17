@@ -162,12 +162,33 @@ export function getCsvExportQueue(): Queue<CsvExportJobData> {
   return csvExportQueue;
 }
 
-export async function enqueuePdfExtractionJob(data: PdfExtractionJobData): Promise<string> {
+export async function enqueuePdfExtractionJob(
+  data: PdfExtractionJobData,
+  options: { jobId?: string } = {},
+): Promise<string> {
   const queue = getPdfExtractionQueue();
   const job = await queue.add('extract-claim-pdf', data, {
-    jobId: `pdf-extract-${data.claimId}`,
+    jobId: options.jobId ?? `pdf-extract-${data.claimId}`,
   });
   return job.id ?? data.claimId;
+}
+
+export const METRICS_QUEUE_NAMES = [
+  PDF_EXTRACTION_QUEUE,
+  EMAIL_NOTIFICATION_QUEUE,
+  WEBHOOK_DELIVERY_QUEUE,
+  CSV_EXPORT_QUEUE,
+  OVERDUE_DEADLINE_SCAN_QUEUE,
+] as const;
+
+export function getQueuesForMetrics(): Array<{ name: string; queue: Queue }> {
+  return [
+    { name: PDF_EXTRACTION_QUEUE, queue: getPdfExtractionQueue() },
+    { name: EMAIL_NOTIFICATION_QUEUE, queue: getEmailNotificationQueue() },
+    { name: WEBHOOK_DELIVERY_QUEUE, queue: getWebhookDeliveryQueue() },
+    { name: CSV_EXPORT_QUEUE, queue: getCsvExportQueue() },
+    { name: OVERDUE_DEADLINE_SCAN_QUEUE, queue: getOverdueDeadlineScanQueue() },
+  ];
 }
 
 export async function enqueueEmailNotificationJob(

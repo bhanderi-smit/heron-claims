@@ -6,6 +6,12 @@ import swaggerUi from 'swagger-ui-express';
 import { ZodError } from 'zod';
 import { getEnv } from '../config/env.js';
 import { checkReadiness } from '../infra/health.js';
+import {
+  createHttpMetricsMiddleware,
+  getMetricsPayload,
+  isMetricsRequestAuthorized,
+  withMetricsMount,
+} from '../infra/metrics.js';
 import { AppError } from './errors.js';
 import { getOpenApiDocument } from './openapi.js';
 import { createApiKeysRouter } from './routes/apiKeys.js';
@@ -60,6 +66,8 @@ export function createApp(): Express {
     next();
   });
 
+  app.use(createHttpMetricsMiddleware());
+
   app.use(express.json({ limit: '1mb' }));
 
   app.get('/health/live', (_req: Request, res: Response) => {
@@ -72,6 +80,23 @@ export function createApp(): Express {
   app.get('/health/ready', async (_req: Request, res: Response) => {
     const result = await checkReadiness();
     res.status(result.ready ? 200 : 503).json(result.body);
+  });
+
+  // Prometheus text exposition metrics endpoint (DEF-4)
+  app.get('/metrics', async (req: Request, res: Response) => {
+    if (!isMetricsRequestAuthorized(req.header('authorization'))) {
+      res.status(401).json({
+        error: {
+          code: 'UNAUTHORIZED',
+          message: 'Valid Bearer metrics token required',
+        },
+      });
+      return;
+    }
+    const { contentType, body } = await getMetricsPayload('api');
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).send(body);
   });
 
   // OpenAPI 3.1 JSON spec & self-hosted Swagger UI (references relative /openapi.json via Nginx)
@@ -99,20 +124,20 @@ export function createApp(): Express {
   );
 
   // Public Partner REST API (/public/v1/*)
-  app.use('/public/v1/claims', createPublicClaimsRouter());
+  app.use('/public/v1/claims', withMetricsMount('/public/v1/claims'), createPublicClaimsRouter());
 
   // App REST API (/api/v1/*)
-  app.use('/api/v1/auth', createAuthRouter());
-  app.use('/api/v1/organisation', createOrganisationRouter());
-  app.use('/api/v1/users', createUsersRouter());
-  app.use('/api/v1/policies', createPoliciesRouter());
-  app.use('/api/v1/approval-rules', createApprovalRulesRouter());
-  app.use('/api/v1/api-keys', createApiKeysRouter());
-  app.use('/api/v1/webhooks', createWebhooksRouter());
-  app.use('/api/v1/audit-logs', createAuditLogsRouter());
-  app.use('/api/v1/reports', createReportsRouter());
-  app.use('/api/v1/exports', createExportsRouter());
-  app.use('/api/v1/claims', createClaimsRouter());
+  app.use('/api/v1/auth', withMetricsMount('/api/v1/auth'), createAuthRouter());
+  app.use('/api/v1/organisation', withMetricsMount('/api/v1/organisation'), createOrganisationRouter());
+  app.use('/api/v1/users', withMetricsMount('/api/v1/users'), createUsersRouter());
+  app.use('/api/v1/policies', withMetricsMount('/api/v1/policies'), createPoliciesRouter());
+  app.use('/api/v1/approval-rules', withMetricsMount('/api/v1/approval-rules'), createApprovalRulesRouter());
+  app.use('/api/v1/api-keys', withMetricsMount('/api/v1/api-keys'), createApiKeysRouter());
+  app.use('/api/v1/webhooks', withMetricsMount('/api/v1/webhooks'), createWebhooksRouter());
+  app.use('/api/v1/audit-logs', withMetricsMount('/api/v1/audit-logs'), createAuditLogsRouter());
+  app.use('/api/v1/reports', withMetricsMount('/api/v1/reports'), createReportsRouter());
+  app.use('/api/v1/exports', withMetricsMount('/api/v1/exports'), createExportsRouter());
+  app.use('/api/v1/claims', withMetricsMount('/api/v1/claims'), createClaimsRouter());
 
   app.use((_req: Request, res: Response) => {
     res.status(404).json({

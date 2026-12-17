@@ -28,6 +28,7 @@ docker compose exec -T api-1 node dist/cli/seed-large.js
 | **OpenAPI 3.1 JSON Spec** | `http://localhost:8080/openapi.json` | Auto-generated from runtime Zod schemas |
 | **Interactive API Docs (Swagger UI)** | `http://localhost:8080/docs` | Self-hosted interactive Public Partner API explorer |
 | **Load Balancer Probes** | `http://localhost:8080/health/live` & `/health/ready` | `X-Instance-Id` distributes across `api-1` and `api-2` |
+| **Prometheus Metrics** | `http://localhost:8080/metrics` | OpenMetrics/Prometheus text format (API, Socket.IO, BullMQ queues & worker totals; internal worker `:3001/metrics`) |
 | **Mailpit Email Catcher UI** | `http://localhost:8025` | Captures all 3 notification triggers locally (`:1025` SMTP) |
 
 Check container health at any time:
@@ -116,7 +117,7 @@ Documented Partner endpoints (`Authorization: Bearer hc_live_...`, `120 req/min/
 All tests run inside Docker Compose against live `mysql`, `redis`, `s3`, `mailpit`, `api-1`, `api-2`, `worker`, and `nginx` containers (zero host Node.js required):
 
 ```bash
-# Run the full Vitest unit, integration, security, concurrency & real Mailpit/webhook suite (19 files, 90 tests)
+# Run the full Vitest unit, integration, security, concurrency & real Mailpit/webhook suite (21 files, 97 tests)
 docker compose --profile test run --rm --build test-runner
 ```
 
@@ -146,13 +147,15 @@ All **16 mandatory functional requirements** and **7 technical requirements** we
   - `GET /api/v1/reports/summary` computes exact DST-safe UTC month intervals for `org.timezone` in Node (avoiding MySQL named-zone `CONVERT_TZ` pitfalls on stock Docker images) and executes 5 covering-index aggregations (`p95 ~560ms` at 200k rows).
   - Async CSV exports (`POST /api/v1/claims/exports`) stream 2,000-row keyset cursor chunks through a Node `PassThrough` into `@aws-sdk/lib-storage` S3 multipart uploads (`~4s` for 200k rows with `< 80 MiB` worker RAM) and proxy downloads safely through Express (`GET /api/v1/exports/:id/download`).
 
-### Deferred Optional Items ("If You Have Time")
-To guarantee depth, security rigor, and clean-Ubuntu reliability across all 16 mandatory requirements, the 5 optional enhancements were intentionally deferred (with supporting tables already modelled where helpful):
-1. Live dry-run preview of draft approval rules against existing claims.
-2. Webhook delivery log UI and manual replay button (`webhook_deliveries` table already persists delivery attempts).
-3. Dedicated Admin queue for PDF extraction failures with manual retry (`claims.extraction_status = 'FAILED'` and `extraction_error` are already recorded).
-4. Prometheus `/metrics` endpoint.
-5. Claim comments with `@mentions` (`claim_comments` table already stores workflow comments).
+### Optional Enhancements ("If You Have Time")
+In addition to all 16 mandatory requirements and 7 technical requirements, three optional operational enhancements have been implemented end-to-end:
+- **Webhook Delivery Log & Manual Replay (`ADMIN`)**: Expandable delivery log drawer per webhook on `/admin/webhooks` (`GET /api/v1/webhooks/:id/deliveries`, status/event filters, cursor pagination, DOB-sanitized payload preview) with a **Replay** button (`POST /api/v1/webhooks/:id/deliveries/:deliveryId/replay`) that validates active/SSRF status, preserves original delivery history, enqueues a fresh HMAC-SHA256 signed delivery, and logs `WEBHOOK_DELIVERY_REPLAYED`.
+- **Admin PDF Extraction Failures Queue & Retry (`ADMIN`)**: Dedicated `/admin/extraction-failures` page (`GET /api/v1/claims/extraction-failures`, backed by composite index `idx_claims_org_extraction_updated` for O(log N) lookups at 200k+ scale) and `POST /api/v1/claims/:id/retry-extraction` (plus inline Admin retry on Claim Detail) verifying S3 PDF existence, enforcing optimistic locking, incrementing `version`, re-enqueuing via version-scoped BullMQ `jobId` (`pdf-extract-<id>-v<version>`), auditing `CLAIM_EXTRACTION_RETRIED`, and updating live via Socket.IO.
+- **Prometheus `/metrics` Endpoint**: Standard Prometheus text exposition (`prom-client`) at `http://localhost:8080/metrics` (and internal `worker:3001/metrics`) covering Node.js runtime metrics, normalized low-cardinality HTTP request counters & latency histograms (never raw UUIDs), active Socket.IO connections, BullMQ queue depth gauges across all 5 queues, and worker job outcomes/durations (with optional `METRICS_AUTH_TOKEN` Bearer protection).
+
+Remaining optional enhancements intentionally deferred:
+1. Live dry-run preview of draft approval rules against existing claims (`DEF-1`).
+2. Claim comments with `@mentions` (`DEF-5`; `claim_comments` table already stores workflow comments).
 
 ### Local S3 Choice (SeaweedFS) & AWS Production Readiness
 - **SeaweedFS S3 Gateway (`chrislusf/seaweedfs:4.58`)**: Chosen for local Docker Compose S3 compatibility because official `minio/minio` images were removed from Docker Hub and `localstack/localstack` now requires an auth token (`LOCALSTACK_AUTH_TOKEN`), which would break zero-credential clean-Ubuntu evaluation. One-shot `s3-init` creates the `heron-claims` bucket idempotently via `@aws-sdk/client-s3`.

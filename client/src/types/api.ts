@@ -333,6 +333,7 @@ export interface ApiKeyDto {
 }
 
 export type WebhookEvent = 'claim.status_changed' | 'claim.approved' | 'claim.payment_recorded';
+export type WebhookDeliveryStatus = 'PENDING' | 'DELIVERED' | 'FAILED';
 
 export interface WebhookDto {
   id: string;
@@ -345,6 +346,51 @@ export interface WebhookDto {
   createdByUserName: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface WebhookDeliveryDto {
+  id: string;
+  webhookId: string;
+  eventType: string;
+  status: WebhookDeliveryStatus;
+  attemptCount: number;
+  lastHttpStatus: number | null;
+  lastError: string | null;
+  nextRetryAt: string | null;
+  deliveredAt: string | null;
+  createdAt: string;
+  payload: Record<string, unknown>;
+}
+
+export interface PaginatedWebhookDeliveriesResponse {
+  data: WebhookDeliveryDto[];
+  nextCursor: string | null;
+  hasMore: boolean;
+}
+
+export interface ExtractionFailureDto {
+  id: string;
+  claimReference: string;
+  externalReference: string | null;
+  status: ClaimStatus;
+  extractionStatus: ExtractionStatus;
+  extractionError: string | null;
+  sourcePdfFilename: string;
+  sourcePdfSizeBytes: number;
+  receivedAt: string;
+  updatedAt: string;
+  version: number;
+  policyId: string | null;
+  policyNumber: string | null;
+  policyholderName: string | null;
+  createdByType: 'USER' | 'API_KEY';
+}
+
+export interface PaginatedExtractionFailuresResponse {
+  data: ExtractionFailureDto[];
+  totalCount: number;
+  nextCursor: string | null;
+  hasMore: boolean;
 }
 
 export type AuditEntityType =

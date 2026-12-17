@@ -1,6 +1,6 @@
 # Heron Claims — Project Progress & Milestone Roadmap (M0–M7)
 
-> **Current Phase**: `M7.3 — Approved by User (All M0–M7 Mandatory Milestones Complete)`
+> **Current Phase**: `Deferred Backlog Batch 1 (DEF-2, DEF-3, DEF-4) — Approved by User`
 > **Authoritative Inputs**: `docs/ASSIGNMENT.md`, `samples/`, `docs/ARCHITECTURE.md`, `docs/DECISIONS.md`, `docs/REQUIREMENTS_TRACEABILITY.md`
 > **Rule**: M0 is approved (`2026-12-16`). Every post-M0 feature (`M1.1`–`M7.3`, or approved milestone pair) MUST still stop at Step 4 for Implementation Plan & Dependency Approval before coding.
 
@@ -399,14 +399,20 @@ Before declaring M7.3 complete, ALL of the following gates from `docs/ASSIGNMENT
 
 ---
 
-## 4. Deferred Backlog (Strictly Separated)
+## 4. Deferred Backlog (Post-M7.3 Optional Enhancements)
 
-Per `docs/ASSIGNMENT.md` ("If you have time") and M0 governance rules, these 5 optional enhancements are **strictly out of scope** during M1–M7 until all 16 mandatory requirements and clean Ubuntu submission gates pass 100%:
+Per `docs/ASSIGNMENT.md` ("If you have time"), these 5 optional enhancements were deferred until all mandatory milestones (`M0`–`M7.3`) passed 100%:
 
-| Deferred ID | Optional Enhancement (`docs/ASSIGNMENT.md`) | Schema / Architecture Readiness |
+| Deferred ID | Optional Enhancement (`docs/ASSIGNMENT.md`) | Status & Verification Evidence |
 |---|---|---|
-| **DEF-1** | Previewing which existing claims a draft approval rule would match before saving it | Rule evaluator in `server/src/domain/` can run read-only dry-run query once M4.1 & M7.3 complete. |
-| **DEF-2** | Webhook delivery log UI with manual replay button | `webhook_deliveries` table (M1.2/M6.2) already persists `status`, `attempt_count`, `last_http_status`, `last_error`, and `payload_json`. |
-| **DEF-3** | Admin view of PDF processing failures with retry action | `claims.extraction_status` (`FAILED`) and `extraction_error` already stored in `claims` table. |
-| **DEF-4** | Prometheus `/metrics` endpoint | Can be added cleanly to Express `/metrics` without altering `/health/*` or Nginx routes. |
-| **DEF-5** | Claim comments with `@mentions` | `claim_comments` table already exists; mention parsing + notification hook can be layered cleanly after M7.3. |
+| **DEF-1** | Previewing which existing claims a draft approval rule would match before saving it | `[ ]` Deferred — rule evaluator in `server/src/domain/` ready for read-only dry-run query. |
+| **DEF-2** | Webhook delivery log UI with manual replay button | `[x]` Approved by User (`2026-12-17`) — `GET /api/v1/webhooks/:id/deliveries` (status/eventType filters, keyset cursor, recursive DOB sanitization, cross-org `404`), `POST /api/v1/webhooks/:id/deliveries/:deliveryId/replay` (new auditable delivery row, `422 WEBHOOK_INACTIVE` if paused, SSRF re-validation, `WEBHOOK_DELIVERY_REPLAYED` audit, fresh HMAC-SHA256 signing), expandable `WebhookDeliveryLogPanel` on `/admin/webhooks` with auto-dismiss/closeable notices. |
+| **DEF-3** | Admin view of PDF processing failures with retry action | `[x]` Approved by User (`2026-12-17`) — migration `20261217000002_add_claims_extraction_status_index.ts` (`idx_claims_org_extraction_updated`, verified `type=ref`, `rows=1`, `Using index` at `200,009` claims), `GET /api/v1/claims/extraction-failures` (`ADMIN` only, DOB-free), `POST /api/v1/claims/:id/retry-extraction` (`409 VERSION_CONFLICT`, `422 EXTRACTION_NOT_FAILED`/`SOURCE_PDF_MISSING`, version-scoped BullMQ `jobId` `pdf-extract-<id>-v<version>`, `CLAIM_EXTRACTION_RETRIED` audit, Socket.IO `claim:updated`), dedicated `/admin/extraction-failures` page (live Socket.IO banner feedback + auto-dismiss/close) + Claim Detail Admin retry button. |
+| **DEF-4** | Prometheus `/metrics` endpoint | `[x]` Approved by User (`2026-12-17`) — `prom-client@^15.1.3`, `GET /metrics` via Nginx `location = /metrics` + internal `worker:3001/metrics` (`text/plain; version=0.0.4`), Node runtime metrics, normalized Express 5 route labels (`withMetricsMount`, zero UUIDs), Socket.IO active connections gauge, 5-queue BullMQ depth gauges, worker job counters/histograms + Redis cluster totals, optional `METRICS_AUTH_TOKEN`. |
+| **DEF-5** | Claim comments with `@mentions` | `[ ]` Deferred — `claim_comments` table ready for mention parsing + notification hook. |
+
+- **Batch 1 Verification Log (`2026-12-17`)**:
+  - `docker compose up -d --build --wait`: exited `0`; `migrate` applied `20261217000002_add_claims_extraction_status_index.ts`; all 8 runtime services `Up (healthy)`.
+  - `docker compose --profile test run --rm --build test-runner`: **21 test files, 97/97 tests passed** in `6.22s` (`tests/unit/def-batch1-metrics-and-schemas.test.ts` + real Docker `tests/integration/def-batch1-webhooks-extraction-metrics.test.ts`).
+  - Live 200k `EXPLAIN` (`heron-home-uk`, `200,009` claims): `type=ref`, `key=idx_claims_org_extraction_updated`, `rows=1`, `Extra=Using index`.
+  - Live HTTP checks: `/metrics` (`200 text/plain; version=0.0.4`), `worker:3001/metrics` (`200`), `/health/live`, `/health/ready`, `/openapi.json`, `/docs/`, `/admin/webhooks`, `/admin/extraction-failures` all `200`; `docs/ASSIGNMENT.md` and `samples/` untouched.

@@ -20,8 +20,9 @@ import {
 } from '../../domain/claimDto.js';
 import { generateClaimReference } from '../../domain/claimReference.js';
 import { buildClaimVisibilityWhere, type ClaimVisibilityActor } from '../../domain/claimVisibility.js';
+import { decodeTimestampIdCursor, encodeTimestampIdCursor } from '../../domain/cursor.js';
 import { calculateAcknowledgementDeadline } from '../../domain/deadlines.js';
-import type { CoverType, DecisionType, UserRole } from '../../domain/enums.js';
+import type { ClaimStatus, CoverType, DecisionType, ExtractionStatus, UserRole } from '../../domain/enums.js';
 import { calculateAmountPayable, fromMinorUnits, toMinorUnits } from '../../domain/money.js';
 import {
   acknowledgeClaimSchema,
@@ -29,11 +30,13 @@ import {
   createClaimExportSchema,
   denyClaimSchema,
   listClaimsQuerySchema,
+  listExtractionFailuresQuerySchema,
   patchClaimSchema,
   reassignApproversSchema,
   recordPaymentSchema,
   requestInfoSchema,
   respondInfoSchema,
+  retryExtractionSchema,
   setSettlementSchema,
   settleClaimSchema,
 } from '../../domain/schemas.js';
@@ -49,6 +52,7 @@ import {
   buildClaimPdfS3Key,
   deleteObjectQuietly,
   getObjectStream,
+  headObjectExists,
   putObjectBuffer,
   sanitizePdfFilename,
 } from '../../infra/s3.js';
@@ -81,6 +85,36 @@ interface IdRow extends RowDataPacket {
 
 interface CountRow extends RowDataPacket {
   cnt: number;
+}
+
+interface ExtractionFailureRow extends RowDataPacket {
+  id: string;
+  organisation_id: string;
+  claim_reference: string;
+  external_reference: string | null;
+  status: ClaimStatus;
+  extraction_status: ExtractionStatus;
+  extraction_error: string | null;
+  source_pdf_filename: string;
+  source_pdf_size_bytes: number;
+  received_at: Date | string;
+  updated_at: Date | string;
+  version: number;
+  policy_id: string | null;
+  policy_number_value: string | null;
+  policyholder_name_value: string | null;
+  created_by_type: 'USER' | 'API_KEY';
+  p_policy_number: string | null;
+  p_policyholder_name: string | null;
+}
+
+interface ClaimExtractionCheckRow extends RowDataPacket {
+  id: string;
+  organisation_id: string;
+  extraction_status: ExtractionStatus;
+  extraction_error: string | null;
+  source_pdf_s3_key: string;
+  version: number;
 }
 
 interface OrgTimezoneRow extends RowDataPacket {
@@ -761,6 +795,96 @@ export function createClaimsRouter(): Router {
 
     res.status(200).json({ totalCount: Number(rows[0]?.cnt ?? 0) });
   });
+
+  // GET /api/v1/claims/extraction-failures?cursor=&limit= (ADMIN only — strictly DOB-free)
+  router.get(
+    '/extraction-failures',
+    requireRoles('ADMIN'),
+    async (req: Request, res: Response) => {
+      const auth = req.auth!;
+      const query = listExtractionFailuresQuerySchema.parse(req.query);
+      const pool = getDbPool();
+
+      const conditions: string[] = [
+        'c.organisation_id = ?',
+        "c.extraction_status = 'FAILED'",
+      ];
+      const params: Array<string | number | Date> = [auth.organisationId];
+
+      if (query.cursor !== undefined) {
+        const decoded = decodeTimestampIdCursor(query.cursor);
+        if (!decoded) {
+          throw badRequest('INVALID_CURSOR', 'Invalid pagination cursor');
+        }
+        conditions.push('(c.updated_at < ? OR (c.updated_at = ? AND c.id < ?))');
+        params.push(decoded.timestamp, decoded.timestamp, decoded.id);
+      }
+
+      const fetchLimit = query.limit + 1;
+
+      const [[countRows], [rows]] = await Promise.all([
+        pool.execute<CountRow[]>(
+          `SELECT COUNT(*) AS cnt
+           FROM claims
+           WHERE organisation_id = ? AND extraction_status = 'FAILED'`,
+          [auth.organisationId],
+        ),
+        pool.execute<ExtractionFailureRow[]>(
+          `SELECT
+             c.id, c.organisation_id, c.claim_reference, c.external_reference,
+             c.status, c.extraction_status, c.extraction_error,
+             c.source_pdf_filename, c.source_pdf_size_bytes,
+             c.received_at, c.updated_at, c.version,
+             c.policy_id, c.policy_number_value, c.policyholder_name_value,
+             c.created_by_type,
+             p.policy_number AS p_policy_number,
+             p.policyholder_name AS p_policyholder_name
+           FROM claims c
+           LEFT JOIN policies p
+             ON p.id = c.policy_id AND p.organisation_id = c.organisation_id
+           WHERE ${conditions.join(' AND ')}
+           ORDER BY c.updated_at DESC, c.id DESC
+           LIMIT ${fetchLimit}`,
+          params,
+        ),
+      ]);
+
+      const hasMore = rows.length > query.limit;
+      const pageRows = hasMore ? rows.slice(0, query.limit) : rows;
+      const lastRow = pageRows[pageRows.length - 1];
+      const nextCursor =
+        hasMore && lastRow ? encodeTimestampIdCursor(lastRow.updated_at, lastRow.id) : null;
+
+      res.status(200).json({
+        data: pageRows.map((row) => ({
+          id: row.id,
+          claimReference: row.claim_reference,
+          externalReference: row.external_reference ?? null,
+          status: row.status,
+          extractionStatus: row.extraction_status,
+          extractionError: row.extraction_error ?? null,
+          sourcePdfFilename: row.source_pdf_filename,
+          sourcePdfSizeBytes: Number(row.source_pdf_size_bytes),
+          receivedAt:
+            row.received_at instanceof Date
+              ? row.received_at.toISOString()
+              : new Date(row.received_at).toISOString(),
+          updatedAt:
+            row.updated_at instanceof Date
+              ? row.updated_at.toISOString()
+              : new Date(row.updated_at).toISOString(),
+          version: Number(row.version),
+          policyId: row.policy_id ?? null,
+          policyNumber: row.p_policy_number ?? row.policy_number_value ?? null,
+          policyholderName: row.p_policyholder_name ?? row.policyholder_name_value ?? null,
+          createdByType: row.created_by_type,
+        })),
+        totalCount: Number(countRows[0]?.cnt ?? 0),
+        nextCursor,
+        hasMore,
+      });
+    },
+  );
 
   // GET /api/v1/claims — Tenant & Adjuster-scoped list with filters, sorting & keyset pagination
   router.get('/', async (req: Request, res: Response) => {
@@ -2701,6 +2825,179 @@ export function createClaimsRouter(): Router {
       } finally {
         conn.release();
       }
+    },
+  );
+
+  // POST /api/v1/claims/:id/retry-extraction (ADMIN only — resets FAILED -> PENDING & re-enqueues BullMQ job)
+  router.post(
+    '/:id/retry-extraction',
+    requireRoles('ADMIN'),
+    async (req: Request, res: Response) => {
+      const auth = req.auth!;
+      const claimId = String(req.params.id ?? '');
+      const input = retryExtractionSchema.parse(req.body ?? {});
+      const pool = getDbPool();
+
+      // 1. Pre-check claim existence (cross-org 404), FAILED status, and S3 object presence outside DB lock
+      const [preRows] = await pool.execute<ClaimExtractionCheckRow[]>(
+        `SELECT id, organisation_id, extraction_status, extraction_error, source_pdf_s3_key, version
+         FROM claims
+         WHERE id = ? AND organisation_id = ?
+         LIMIT 1`,
+        [claimId, auth.organisationId],
+      );
+
+      const preClaim = preRows[0];
+      if (!preClaim) {
+        throw notFound('CLAIM_NOT_FOUND', 'Claim not found');
+      }
+
+      if (input.expectedVersion !== undefined && Number(preClaim.version) !== input.expectedVersion) {
+        const latest = await fetchClaimDetailForActor(pool, claimId, auth);
+        throw conflict(
+          'VERSION_CONFLICT',
+          'Claim was modified by another user. Reload the latest version and try again.',
+          { currentClaim: latest },
+        );
+      }
+
+      if (preClaim.extraction_status !== 'FAILED') {
+        throw unprocessableEntity(
+          'EXTRACTION_NOT_FAILED',
+          `PDF extraction retry is only permitted when extraction status is FAILED (current: ${preClaim.extraction_status})`,
+        );
+      }
+
+      const objectExists = await headObjectExists(preClaim.source_pdf_s3_key);
+      if (!objectExists) {
+        throw unprocessableEntity(
+          'SOURCE_PDF_MISSING',
+          'Original claim PDF object is missing from S3 storage and cannot be re-extracted',
+        );
+      }
+
+      // 2. Atomically lock claim row, reset FAILED -> PENDING, increment version, and write audit log
+      const conn = await pool.getConnection();
+      let newVersion = 0;
+      let s3Key = preClaim.source_pdf_s3_key;
+      let updatedDetail: ClaimDetailDto | null = null;
+
+      try {
+        await conn.beginTransaction();
+
+        const [lockedRows] = await conn.execute<ClaimExtractionCheckRow[]>(
+          `SELECT id, organisation_id, extraction_status, extraction_error, source_pdf_s3_key, version
+           FROM claims
+           WHERE id = ? AND organisation_id = ?
+           LIMIT 1
+           FOR UPDATE`,
+          [claimId, auth.organisationId],
+        );
+
+        const current = lockedRows[0];
+        if (!current) {
+          throw notFound('CLAIM_NOT_FOUND', 'Claim not found');
+        }
+
+        const targetVersion = input.expectedVersion ?? Number(current.version);
+        if (Number(current.version) !== targetVersion) {
+          await conn.rollback();
+          const latest = await fetchClaimDetailForActor(pool, claimId, auth);
+          throw conflict(
+            'VERSION_CONFLICT',
+            'Claim was modified by another user. Reload the latest version and try again.',
+            { currentClaim: latest },
+          );
+        }
+
+        if (current.extraction_status !== 'FAILED') {
+          throw unprocessableEntity(
+            'EXTRACTION_NOT_FAILED',
+            `PDF extraction retry is only permitted when extraction status is FAILED (current: ${current.extraction_status})`,
+          );
+        }
+
+        const now = new Date();
+        const [updateRes] = await conn.execute(
+          `UPDATE claims
+           SET extraction_status = 'PENDING',
+               extraction_error = NULL,
+               version = version + 1,
+               updated_at = ?
+           WHERE id = ? AND organisation_id = ? AND extraction_status = 'FAILED' AND version = ?`,
+          [now, current.id, auth.organisationId, targetVersion],
+        );
+
+        if (((updateRes as { affectedRows?: number }).affectedRows ?? 0) === 0) {
+          await conn.rollback();
+          const latest = await fetchClaimDetailForActor(pool, claimId, auth);
+          throw conflict('VERSION_CONFLICT', 'Claim was modified by another user.', {
+            currentClaim: latest,
+          });
+        }
+
+        newVersion = targetVersion + 1;
+        s3Key = current.source_pdf_s3_key;
+
+        await writeAuditLog(conn, {
+          organisationId: auth.organisationId,
+          entityType: 'CLAIM',
+          entityId: current.id,
+          action: 'CLAIM_EXTRACTION_RETRIED',
+          actorType: 'USER',
+          actorUserId: auth.userId,
+          changes: {
+            before: {
+              extractionStatus: 'FAILED',
+              extractionError: current.extraction_error,
+            },
+            after: {
+              extractionStatus: 'PENDING',
+              extractionError: null,
+            },
+          },
+        });
+
+        updatedDetail = await fetchClaimDetailForActor(conn, current.id, auth);
+        await conn.commit();
+      } catch (err) {
+        await conn.rollback();
+        throw err;
+      } finally {
+        conn.release();
+      }
+
+      // 3. Enqueue fresh BullMQ job with version-scoped jobId to avoid BullMQ retained failed-job dedup
+      try {
+        await enqueuePdfExtractionJob(
+          {
+            claimId,
+            organisationId: auth.organisationId,
+            s3Key,
+          },
+          { jobId: `pdf-extract-${claimId}-v${newVersion}` },
+        );
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message.slice(0, 500) : 'Failed to enqueue PDF extraction retry';
+        await pool.execute(
+          `UPDATE claims
+           SET extraction_status = 'FAILED', extraction_error = ?, updated_at = ?
+           WHERE id = ? AND organisation_id = ?`,
+          [message, new Date(), claimId, auth.organisationId],
+        );
+        throw err;
+      }
+
+      if (updatedDetail) {
+        await emitClaimEvent(
+          'claim:updated',
+          toRealtimeClaimPayload(updatedDetail, 'EXTRACTION_RETRIED'),
+          { assessmentCycle: updatedDetail.assessmentCycle },
+        );
+      }
+
+      res.status(202).json({ claim: updatedDetail });
     },
   );
 

@@ -985,3 +985,33 @@ export const createClaimExportSchema = z
   });
 
 export type ClaimExportFilters = z.infer<typeof createClaimExportSchema>;
+
+// -----------------------------------------------------------------------------
+// Deferred Backlog Batch 1 Schemas (DEF-2 Webhook Deliveries & DEF-3 Extraction Retries)
+// -----------------------------------------------------------------------------
+
+export const listWebhookDeliveriesQuerySchema = z.object({
+  status: webhookDeliveryStatusSchema.optional(),
+  eventType: webhookEventSchema.optional(),
+  cursor: z
+    .string()
+    .trim()
+    .max(256)
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : undefined)),
+  limit: z.coerce.number().int().min(1).max(100).default(25),
+});
+
+export const listExtractionFailuresQuerySchema = z.object({
+  cursor: z
+    .string()
+    .trim()
+    .max(256)
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : undefined)),
+  limit: z.coerce.number().int().min(1).max(100).default(25),
+});
+
+export const retryExtractionSchema = z.object({
+  expectedVersion: expectedVersionField.optional(),
+});
