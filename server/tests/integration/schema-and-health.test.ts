@@ -11,6 +11,7 @@ const EXPECTED_TABLES = [
   'audit_logs',
   'claim_approvals',
   'claim_approver_assignments',
+  'claim_comment_mentions',
   'claim_comments',
   'claim_decider_history',
   'claims',
@@ -48,7 +49,7 @@ afterAll(async () => {
 });
 
 describe('M1.1 + M1.2 Infrastructure, Schema & Health Integration', () => {
-  it('verifies all 15 InnoDB tables exist in MySQL 8.4', async () => {
+  it('verifies all 16 InnoDB tables exist in MySQL 8.4', async () => {
     const pool = getDbPool();
     const [rows] = await pool.query<RowDataPacket[]>(
       `SELECT TABLE_NAME, ENGINE, TABLE_COLLATION

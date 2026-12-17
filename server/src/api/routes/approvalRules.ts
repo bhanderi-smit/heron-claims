@@ -1,17 +1,26 @@
 import { Router, type Request, type Response } from 'express';
 import type { Pool, PoolConnection, RowDataPacket } from 'mysql2/promise';
 import {
+  calculateDaysFromIncidentToReceipt,
+  evaluateDraftRuleAgainstClaim,
   parseApproverUserIdsJson,
   parseConditionsJson,
+  PREVIEW_CHUNK_SIZE,
+  PREVIEW_SCAN_LIMIT,
   toApprovalRuleDto,
+  toEvaluableApprovalRule,
   type ApprovalRuleDto,
+  type ApprovalRulePreviewClaimDto,
+  type ApprovalRulePreviewResponseDto,
   type ApprovalRuleRow,
+  type EvaluableApprovalRule,
   type NamedApproverSummary,
 } from '../../domain/approvalRules.js';
-import type { UserRole } from '../../domain/enums.js';
+import type { ClaimStatus, CoverType, TypeOfLoss, UserRole } from '../../domain/enums.js';
 import {
   approvalRuleFullConfigSchema,
   createApprovalRuleSchema,
+  previewApprovalRuleSchema,
   reorderApprovalRulesSchema,
   updateApprovalRuleSchema,
 } from '../../domain/schemas.js';
@@ -38,6 +47,138 @@ interface MaxOrderRow extends RowDataPacket {
 interface RuleOrderRow extends RowDataPacket {
   id: string;
   priority_order: number;
+}
+
+interface OrgTimezoneRow extends RowDataPacket {
+  timezone: string;
+}
+
+interface CountRow extends RowDataPacket {
+  cnt: number;
+}
+
+/**
+ * Strictly DOB-free lean projection for DEF-1 draft approval rule dry-run preview.
+ */
+interface PreviewClaimRow extends RowDataPacket {
+  id: string;
+  claim_reference: string;
+  status: ClaimStatus;
+  received_at: Date | string;
+  incident_date: Date | string | null;
+  type_of_loss: TypeOfLoss | null;
+  amount_claimed: string | null;
+  policy_id: string | null;
+  policy_number_value: string | null;
+  policyholder_name_value: string | null;
+  p_policy_number: string | null;
+  p_policyholder_name: string | null;
+  p_cover_type: CoverType | null;
+}
+
+const PREVIEW_CLAIM_SELECT = `
+  c.id, c.claim_reference, c.status, c.received_at, c.incident_date,
+  c.type_of_loss, c.amount_claimed, c.policy_id,
+  c.policy_number_value, c.policyholder_name_value,
+  p.policy_number AS p_policy_number,
+  p.policyholder_name AS p_policyholder_name,
+  p.cover_type AS p_cover_type
+`;
+
+function toDateObj(val: Date | string): Date {
+  return val instanceof Date ? val : new Date(val);
+}
+
+function toNullableDateOnly(val: Date | string | null): string | null {
+  if (val === null) return null;
+  if (val instanceof Date) return val.toISOString().slice(0, 10);
+  return String(val).slice(0, 10);
+}
+
+/**
+ * Index-native keyset stream over claims for a single status (idx_claims_org_status_received)
+ * or all statuses (idx_claims_org_received_id) with ZERO filesort and ZERO policyholder_dob selection.
+ */
+class PreviewClaimKeysetStream {
+  private buffer: PreviewClaimRow[] = [];
+  private index = 0;
+  private exhausted = false;
+  private cursorReceivedAt: Date | null = null;
+  private cursorId: string | null = null;
+
+  constructor(
+    private readonly pool: Pool,
+    private readonly organisationId: string,
+    private readonly statusFilter: ClaimStatus | null,
+  ) {}
+
+  private async refill(): Promise<void> {
+    if (this.exhausted) return;
+    const conditions: string[] = ['c.organisation_id = ?'];
+    const params: Array<string | Date> = [this.organisationId];
+
+    if (this.statusFilter !== null) {
+      conditions.push('c.status = ?');
+      params.push(this.statusFilter);
+    }
+
+    if (this.cursorReceivedAt !== null && this.cursorId !== null) {
+      conditions.push('(c.received_at < ? OR (c.received_at = ? AND c.id < ?))');
+      params.push(this.cursorReceivedAt, this.cursorReceivedAt, this.cursorId);
+    }
+
+    const indexHint =
+      this.statusFilter !== null
+        ? 'FORCE INDEX (idx_claims_org_status_received)'
+        : 'FORCE INDEX (idx_claims_org_received_id)';
+
+    const [rows] = await this.pool.execute<PreviewClaimRow[]>(
+      `SELECT ${PREVIEW_CLAIM_SELECT}
+       FROM claims c ${indexHint}
+       LEFT JOIN policies p
+         ON p.id = c.policy_id AND p.organisation_id = c.organisation_id
+       WHERE ${conditions.join(' AND ')}
+       ORDER BY c.received_at DESC, c.id DESC
+       LIMIT ${PREVIEW_CHUNK_SIZE}`,
+      params,
+    );
+
+    this.buffer = rows;
+    this.index = 0;
+    if (rows.length < PREVIEW_CHUNK_SIZE) {
+      this.exhausted = true;
+    }
+    if (rows.length > 0) {
+      const last = rows[rows.length - 1]!;
+      this.cursorReceivedAt = toDateObj(last.received_at);
+      this.cursorId = last.id;
+    }
+  }
+
+  async peek(): Promise<PreviewClaimRow | null> {
+    if (this.index < this.buffer.length) {
+      return this.buffer[this.index]!;
+    }
+    if (this.exhausted) {
+      return null;
+    }
+    await this.refill();
+    return this.index < this.buffer.length ? this.buffer[this.index]! : null;
+  }
+
+  consume(): PreviewClaimRow | null {
+    if (this.index >= this.buffer.length) return null;
+    return this.buffer[this.index++] ?? null;
+  }
+}
+
+function isRowNewer(a: PreviewClaimRow, b: PreviewClaimRow): boolean {
+  const aMs = toDateObj(a.received_at).getTime();
+  const bMs = toDateObj(b.received_at).getTime();
+  if (aMs !== bMs) {
+    return aMs > bMs;
+  }
+  return a.id > b.id;
 }
 
 const RULE_SELECT_COLUMNS = `
@@ -150,6 +291,259 @@ export function createApprovalRulesRouter(): Router {
     const pool = getDbPool();
     const rules = await fetchOrderedRuleDtos(pool, auth.organisationId);
     res.status(200).json({ data: rules });
+  });
+
+  // POST /api/v1/approval-rules/preview — Read-only dry-run preview of a draft rule against existing org claims (DEF-1)
+  router.post('/preview', async (req: Request, res: Response) => {
+    const auth = req.auth!;
+    const input = previewApprovalRuleSchema.parse(req.body);
+    const pool = getDbPool();
+
+    // Load org timezone and existing rules in parallel (strictly read-only, zero mutations/audit)
+    const [[orgRows], [allRuleRows]] = await Promise.all([
+      pool.execute<OrgTimezoneRow[]>(
+        `SELECT timezone FROM organisations WHERE id = ? LIMIT 1`,
+        [auth.organisationId],
+      ),
+      pool.execute<ApprovalRuleQueryRow[]>(
+        `SELECT ${RULE_SELECT_COLUMNS}
+         FROM approval_rules
+         WHERE organisation_id = ?
+         ORDER BY priority_order ASC, id ASC`,
+        [auth.organisationId],
+      ),
+    ]);
+
+    const orgTimezone = orgRows[0]?.timezone ?? 'Europe/London';
+
+    let editingExistingRule: ApprovalRuleQueryRow | undefined;
+    if (input.editingRuleId !== undefined) {
+      editingExistingRule = allRuleRows.find((r) => r.id === input.editingRuleId);
+      if (!editingExistingRule) {
+        throw notFound('APPROVAL_RULE_NOT_FOUND', 'Approval rule not found');
+      }
+    }
+
+    const maxExistingOrder = allRuleRows.reduce(
+      (max, r) => Math.max(max, Number(r.priority_order)),
+      0,
+    );
+    const draftPriorityOrder =
+      input.priorityOrder ??
+      (editingExistingRule ? Number(editingExistingRule.priority_order) : maxExistingOrder + 1);
+
+    // Higher-priority active rules that evaluate BEFORE this draft rule under first-match-wins (E5)
+    const higherPriorityActiveRules: EvaluableApprovalRule[] = allRuleRows
+      .filter((r) => {
+        if (!Boolean(r.is_active)) return false;
+        if (input.editingRuleId && r.id === input.editingRuleId) return false;
+        const order = Number(r.priority_order);
+        if (order < draftPriorityOrder) return true;
+        if (order === draftPriorityOrder && input.editingRuleId && r.id < input.editingRuleId) {
+          return true;
+        }
+        return false;
+      })
+      .map(toEvaluableApprovalRule)
+      .filter((r) => r.conditions.length > 0);
+
+    // Exact covering-index count of claims in scope
+    let totalInScope = 0;
+    if (input.statusScope === 'OPEN') {
+      const [[repRows], [infoRows]] = await Promise.all([
+        pool.execute<CountRow[]>(
+          `SELECT COUNT(*) AS cnt FROM claims WHERE organisation_id = ? AND status = 'REPORTED'`,
+          [auth.organisationId],
+        ),
+        pool.execute<CountRow[]>(
+          `SELECT COUNT(*) AS cnt FROM claims WHERE organisation_id = ? AND status = 'INFORMATION_REQUESTED'`,
+          [auth.organisationId],
+        ),
+      ]);
+      totalInScope = Number(repRows[0]?.cnt ?? 0) + Number(infoRows[0]?.cnt ?? 0);
+    } else {
+      const [allCountRows] = await pool.execute<CountRow[]>(
+        `SELECT COUNT(*) AS cnt FROM claims WHERE organisation_id = ?`,
+        [auth.organisationId],
+      );
+      totalInScope = Number(allCountRows[0]?.cnt ?? 0);
+    }
+
+    const streams: PreviewClaimKeysetStream[] =
+      input.statusScope === 'OPEN'
+        ? [
+            new PreviewClaimKeysetStream(pool, auth.organisationId, 'REPORTED'),
+            new PreviewClaimKeysetStream(pool, auth.organisationId, 'INFORMATION_REQUESTED'),
+          ]
+        : [new PreviewClaimKeysetStream(pool, auth.organisationId, null)];
+
+    let scannedCount = 0;
+    let matchedCount = 0;
+    let effectiveWinCount = 0;
+    let shadowedCount = 0;
+
+    const shadowedRuleCounts = new Map<
+      string,
+      { ruleId: string; ruleName: string; priorityOrder: number; count: number }
+    >();
+    const winningSamples: ApprovalRulePreviewClaimDto[] = [];
+    const shadowedSamples: ApprovalRulePreviewClaimDto[] = [];
+
+    const draftEvaluable = {
+      combinator: input.combinator,
+      conditions: input.conditions,
+    };
+
+    while (scannedCount < PREVIEW_SCAN_LIMIT) {
+      let bestStream: PreviewClaimKeysetStream | null = null;
+      let bestRow: PreviewClaimRow | null = null;
+
+      for (const stream of streams) {
+        const candidate = await stream.peek();
+        if (!candidate) continue;
+        if (!bestRow || isRowNewer(candidate, bestRow)) {
+          bestRow = candidate;
+          bestStream = stream;
+        }
+      }
+
+      if (!bestStream || !bestRow) {
+        break;
+      }
+
+      bestStream.consume();
+      scannedCount += 1;
+
+      const receivedAt = toDateObj(bestRow.received_at);
+      const incidentDate = toNullableDateOnly(bestRow.incident_date);
+      const ctx = {
+        amountClaimed: bestRow.amount_claimed,
+        typeOfLoss: bestRow.type_of_loss,
+        coverType: bestRow.p_cover_type ?? null,
+        receivedAt,
+        incidentDate,
+        orgTimezone,
+      };
+
+      const outcome = evaluateDraftRuleAgainstClaim(
+        draftEvaluable,
+        higherPriorityActiveRules,
+        ctx,
+      );
+
+      if (!outcome.matched) {
+        continue;
+      }
+
+      matchedCount += 1;
+
+      if (outcome.wouldWin) {
+        effectiveWinCount += 1;
+        if (winningSamples.length < input.sampleLimit) {
+          winningSamples.push({
+            id: bestRow.id,
+            claimReference: bestRow.claim_reference,
+            status: bestRow.status,
+            receivedAt: receivedAt.toISOString(),
+            incidentDate,
+            daysFromIncidentToReceipt: calculateDaysFromIncidentToReceipt(
+              receivedAt,
+              incidentDate,
+              orgTimezone,
+            ),
+            typeOfLoss: bestRow.type_of_loss,
+            amountClaimed: bestRow.amount_claimed !== null ? String(bestRow.amount_claimed) : null,
+            coverType: bestRow.p_cover_type ?? null,
+            policyNumber: bestRow.p_policy_number ?? bestRow.policy_number_value ?? null,
+            policyholderName: bestRow.p_policyholder_name ?? bestRow.policyholder_name_value ?? null,
+            wouldWin: true,
+            shadowedByRuleId: null,
+            shadowedByRuleName: null,
+            shadowedByRulePriorityOrder: null,
+          });
+        }
+      } else {
+        shadowedCount += 1;
+        const shadower = outcome.shadowedByRule!;
+        const existingBucket = shadowedRuleCounts.get(shadower.id);
+        if (existingBucket) {
+          existingBucket.count += 1;
+        } else {
+          shadowedRuleCounts.set(shadower.id, {
+            ruleId: shadower.id,
+            ruleName: shadower.name,
+            priorityOrder: shadower.priorityOrder,
+            count: 1,
+          });
+        }
+
+        if (shadowedSamples.length < input.sampleLimit) {
+          shadowedSamples.push({
+            id: bestRow.id,
+            claimReference: bestRow.claim_reference,
+            status: bestRow.status,
+            receivedAt: receivedAt.toISOString(),
+            incidentDate,
+            daysFromIncidentToReceipt: calculateDaysFromIncidentToReceipt(
+              receivedAt,
+              incidentDate,
+              orgTimezone,
+            ),
+            typeOfLoss: bestRow.type_of_loss,
+            amountClaimed: bestRow.amount_claimed !== null ? String(bestRow.amount_claimed) : null,
+            coverType: bestRow.p_cover_type ?? null,
+            policyNumber: bestRow.p_policy_number ?? bestRow.policy_number_value ?? null,
+            policyholderName: bestRow.p_policyholder_name ?? bestRow.policyholder_name_value ?? null,
+            wouldWin: false,
+            shadowedByRuleId: shadower.id,
+            shadowedByRuleName: shadower.name,
+            shadowedByRulePriorityOrder: shadower.priorityOrder,
+          });
+        }
+      }
+    }
+
+    const isTruncated = totalInScope > scannedCount;
+    const estimatedMatchedTotal =
+      isTruncated && scannedCount > 0
+        ? Math.round((matchedCount / scannedCount) * totalInScope)
+        : null;
+    const estimatedEffectiveWinTotal =
+      isTruncated && scannedCount > 0
+        ? Math.round((effectiveWinCount / scannedCount) * totalInScope)
+        : null;
+
+    // Prioritize effective-win samples first, then fill remaining sample slots with shadowed matches
+    const remainingSlots = Math.max(0, input.sampleLimit - winningSamples.length);
+    const sampleClaims = [
+      ...winningSamples,
+      ...shadowedSamples.slice(0, remainingSlots),
+    ];
+
+    const shadowedByRules = Array.from(shadowedRuleCounts.values()).sort(
+      (a, b) => a.priorityOrder - b.priorityOrder || b.count - a.count,
+    );
+
+    const preview: ApprovalRulePreviewResponseDto = {
+      statusScope: input.statusScope,
+      totalInScope,
+      scannedCount,
+      scanLimit: PREVIEW_SCAN_LIMIT,
+      isTruncated,
+      matchedCount,
+      effectiveWinCount,
+      shadowedCount,
+      estimatedMatchedTotal,
+      estimatedEffectiveWinTotal,
+      draftPriorityOrder,
+      draftIsActive: input.isActive,
+      draftOutcomeType: input.outcomeType,
+      higherPriorityActiveRulesCount: higherPriorityActiveRules.length,
+      shadowedByRules,
+      sampleClaims,
+    };
+
+    res.status(200).json({ preview });
   });
 
   // POST /api/v1/approval-rules — Create a new ordered approval rule

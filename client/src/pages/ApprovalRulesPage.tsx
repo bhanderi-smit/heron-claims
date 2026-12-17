@@ -307,6 +307,7 @@ export function ApprovalRulesPage() {
       {modalRule !== undefined && (
         <ApprovalRuleModal
           existingRule={modalRule}
+          nextPriorityOrder={rules.length + 1}
           eligibleUsers={eligibleUsers}
           currency={currency}
           onClose={() => setModalRule(undefined)}

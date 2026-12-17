@@ -1,9 +1,9 @@
 # Project State — Heron Claims
 
-**Current Milestone**: `Deferred Backlog Batch 1 (DEF-2, DEF-3, DEF-4) — Approved by User`  
+**Current Milestone**: `All Mandatory Milestones (M0–M7.3) & All Deferred Backlog Items (DEF-1–DEF-5) — Approved by User`  
 **Last Updated**: `2026-12-17`  
 **Repository Path**: `d:\Projects\heron-claims`  
-**Git Branch / Baseline Commit**: `main` (M0–M7.3 approved & committed)
+**Git Branch / Baseline Commit**: `main` (M0–M7.3 & Deferred Batches 1–2 approved & committed)
 
 ---
 
@@ -29,6 +29,7 @@ All authoritative inputs remain completely untouched (`git diff docs/ASSIGNMENT.
 | M7.1 + M7.2 Standard & 200k Bulk Seed CLIs, Admin Reports (Org-Timezone Monthly Cohorts) & Async 200k S3 Streaming CSV Export | Approved by User (`2026-12-16`) | `compose.yaml` (`./samples:/app/samples:ro` on `api-1`/`api-2`), `server/src/cli/{seedShared,seed,seed-large,benchmark-200k}.ts`, `server/src/domain/{reports,csv,schemas}.ts`, `server/src/api/services/claimFilters.ts`, `server/src/api/routes/{reports,exports,claims}.ts` (incl. `GET /api/v1/claims/count` & index-native `sortBy=amountClaimed`), `server/src/infra/{s3,queues}.ts` (`@aws-sdk/lib-storage@^3.700.0`), `server/src/realtime/events.ts`, `server/src/worker/{csvExportWorker,index}.ts`, `client/src/{types/api,router,App,components/AppShell,pages/ReportsPage,pages/ClaimsListPage}.tsx`, Vitest suite (`19` files, `90/90` passing in `5.92s`), and full 200k benchmark (`seed-large.js` `44.95s`, list `p95 <= 12.18ms`, report `p95 = 562.87ms`, 200k streaming CSV export `3.81s–4.10s`). |
 | M7.3 Final `README.md`, Synced QA Runbook, TypeScript 7.0.2 Upgrade & Clean-Slate Full QA Sweep | Approved by User (`2026-12-17`) | Root `README.md` (all 5 mandatory submission sections, zero host Node/`make` prerequisites), synchronized `docs/QA_RUNBOOK.md`, upgraded `typescript` to `^7.0.2` in both `server/` and `client/` (`tsc` 0 errors), clean-volume (`docker compose down -v`, zero `.env`) verbatim README execution (`up -d --build --wait` `27s`, `seed.js` ×2 idempotent, `seed-large.js` `43.18s`, `benchmark-200k.js` all SLAs passed, `test-runner` `19/19` files `90/90` tests in `6.83s`), Nginx `api-1`/`api-2` alternation + `api-1` stop failover (`6/6` `200`), MySQL stop `503`/`200` probe check, worker/Mailpit/OpenAPI/Docs/SPA checks, and both-org Partner API key flow verified live. |
 | Deferred Batch 1 (`DEF-2`, `DEF-3`, `DEF-4`): Webhook Delivery Log & Replay, Admin PDF Extraction Failures & Retry, Prometheus `/metrics` | Approved by User (`2026-12-17`) | `prom-client@^15.1.3` (`server/`), migration `20261217000002_add_claims_extraction_status_index.ts` (`idx_claims_org_extraction_updated` verified `type=ref`, `rows=1`, `Using index` at `200,009` Org-1 claims), `server/src/infra/{metrics,queues}.ts`, `server/src/api/{app,routes/webhooks,routes/claims}.ts`, `server/src/worker/index.ts`, `server/src/realtime/events.ts`, `infra/nginx/nginx.conf` (`location = /metrics`), `compose.yaml`/`.env.example` (`METRICS_AUTH_TOKEN`), `client/src/{types/api,components/WebhookDeliveryLogPanel,pages/WebhooksPage,pages/ExtractionFailuresPage,pages/ClaimDetailPage,router,components/AppShell,App,context/SocketContext}.tsx`, `README.md`, and Vitest suite (`21` files, `97/97` tests passing in `6.22s`). |
+| Deferred Batch 2 (`DEF-1`, `DEF-5`): Live Dry-Run Approval Rule Preview & Claim Comments with `@mentions` | Approved by User (`2026-12-17`) | Zero new npm packages; migration `20261217000003_add_claim_comment_mentions.ts` (`claim_comment_mentions` 16th InnoDB table), `server/src/domain/{approvalRules,mentions,claimDto,schemas}.ts`, `server/src/api/routes/{approvalRules,claims}.ts`, `server/src/infra/queues.ts`, `server/src/worker/emailNotificationWorker.ts`, `server/src/realtime/events.ts`, `client/src/{types/api,components/ApprovalRuleModal,pages/ApprovalRulesPage,components/ClaimCommentsSection,components/ClaimWorkflowBar,pages/ClaimDetailPage}.tsx`, `README.md`, Vitest suite (`23` files, `109/109` tests passing in `6.58s`), and 200k Org-1 preview benchmark (`OPEN` `p95 = 132.3ms`, `ALL` `p95 = 68.6ms–105.7ms`, zero filesorts). |
 
 ---
 
@@ -74,19 +75,23 @@ The following architectural decisions, edge-case product rules, and quota-smart 
 ## 4. Deferred Backlog Status
 
 Post-M7.3 optional enhancements (`docs/ASSIGNMENT.md` "If you have time"):
-1. **DEF-1** — Draft approval rule live preview against existing claims *(Deferred)*.
+1. **DEF-1** — Draft approval rule live preview against existing claims *(Approved by User `2026-12-17`)*.
 2. **DEF-2** — Webhook delivery log UI and manual replay button *(Approved by User `2026-12-17`)*.
 3. **DEF-3** — Admin view of PDF processing failures with retry action *(Approved by User `2026-12-17`)*.
 4. **DEF-4** — Prometheus `/metrics` endpoint *(Approved by User `2026-12-17`)*.
-5. **DEF-5** — Claim comments with `@mentions` *(Deferred)*.
+5. **DEF-5** — Claim comments with `@mentions` *(Approved by User `2026-12-17`)*.
 
 ---
 
 ## 5. Exact Next Allowed Action
 
-**Deferred Backlog Batch 1 (`DEF-2`, `DEF-3`, `DEF-4`) is approved by the user (`2026-12-17`) and committed to Git!**
-- `docker compose up -d --build --wait`: exited `0`; `migrate` applied `20261217000002_add_claims_extraction_status_index.ts` cleanly; all 8 runtime services `Up (healthy)`.
-- `docker compose --profile test run --rm --build test-runner`: **21 passed (21), 97/97 tests passed** in `6.22s` (including `tests/unit/def-batch1-metrics-and-schemas.test.ts` and real Docker `tests/integration/def-batch1-webhooks-extraction-metrics.test.ts`).
-- 200k MySQL `EXPLAIN` on Org 1 (`200,009` claims): confirmed `type = ref`, `key = idx_claims_org_extraction_updated`, `rows = 1`, `Extra = Using index`.
-- Live endpoints verified: `GET http://localhost:8080/metrics` (`200 text/plain; version=0.0.4`, full normalized Express 5 route labels, zero UUIDs, Socket.IO + BullMQ + cluster worker metrics), `worker:3001/metrics` (`200`), `/health/live` & `/health/ready` (`200`), `/openapi.json` & `/docs/` (`200`), `/admin/webhooks` & `/admin/extraction-failures` (`200 text/html`), and `git status --short docs/ASSIGNMENT.md samples/` completely clean.
-- Remaining optional deferred items (`DEF-1`, `DEF-5`) await explicit user instruction before starting Steps 1–3.
+**All Mandatory Milestones (`M0`–`M7.3`) and All 5 Optional Deferred Enhancements (`DEF-1`–`DEF-5`) are Approved by the User (`2026-12-17`) and Committed on `main`!**
+- `docker compose up -d --build --wait`: exited `0`; `migrate` applied `20261217000003_add_claim_comment_mentions.ts` cleanly (16 InnoDB tables); all 8 runtime services `Up (healthy)`.
+- `docker compose --profile test run --rm --build test-runner`: **23 passed (23), 109/109 tests passed** in `6.58s` (including `tests/unit/def-batch2-preview-and-mentions.test.ts` and real Docker `tests/integration/def-batch2-preview-and-comments.test.ts`).
+- 200k Org-1 (`200,011` claims) `DEF-1` preview benchmark & MySQL `EXPLAIN`:
+  - `EXPLAIN` page-2 keyset scans: `type=range`, `key=idx_claims_org_status_received` (`OPEN`) / `idx_claims_org_received_id` (`ALL`), `Extra="Using where; Using index"` (zero filesorts).
+  - `OPEN` (`WATER_DAMAGE > 1000`): **`p95 = 132.3ms`** (`totalInScope: 30,004`, `scanned: 10,000`, `isTruncated: true`).
+  - `ALL` (`WATER_DAMAGE > 1000`): **`p95 = 68.6ms`** (`totalInScope: 200,011`, `scanned: 10,000`, `isTruncated: true`).
+  - `ALL` (`OR days_from_incident > 10 OR cover LANDLORD`): **`p95 = 105.7ms`**.
+- Live checks verified: `/metrics` has `0` UUIDs with normalized `/api/v1/approval-rules/preview`, `/api/v1/claims/:id/comments`, `/api/v1/claims/:id/mentionable-users` labels; SPA `/admin/approval-rules` & `/claims` return `200`; `git status --short docs/ASSIGNMENT.md samples/` completely clean.
+- Repository is submission-ready; awaiting any further user instructions.

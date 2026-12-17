@@ -1,6 +1,6 @@
 import { Worker, type Job } from 'bullmq';
 import type { RowDataPacket } from 'mysql2/promise';
-import type { ApproverGroupType, ClaimPriority, ClaimStatus } from '../domain/enums.js';
+import type { ApproverGroupType, ClaimPriority, ClaimStatus, UserRole } from '../domain/enums.js';
 import { getDbPool } from '../infra/db.js';
 import { sendNotificationEmail } from '../infra/mailer.js';
 import { EMAIL_NOTIFICATION_QUEUE, type EmailNotificationJobData } from '../infra/queues.js';
@@ -33,6 +33,17 @@ interface RecipientRow extends RowDataPacket {
   id: string;
   email: string;
   full_name: string;
+}
+
+interface MentionRecipientRow extends RowDataPacket {
+  id: string;
+  email: string;
+  full_name: string;
+  role: UserRole;
+}
+
+interface UserIdRow extends RowDataPacket {
+  user_id: string;
 }
 
 function formatDateTimeInOrgTz(val: Date | string, timeZone: string): string {
@@ -263,6 +274,110 @@ export async function processEmailNotificationJob(
     });
 
     return { sent: true, recipientCount: 1 };
+  }
+
+  if (data.type === 'CLAIM_COMMENT_MENTION') {
+    const candidateIds = Array.from(
+      new Set(data.mentionedUserIds.filter((uid) => uid !== data.authorUserId)),
+    );
+    if (candidateIds.length === 0) {
+      return { sent: false, recipientCount: 0 };
+    }
+
+    const pool = getDbPool();
+    const placeholders = candidateIds.map(() => '?').join(', ');
+    const [candidateRows] = await pool.execute<MentionRecipientRow[]>(
+      `SELECT id, email, full_name, role
+       FROM users
+       WHERE organisation_id = ?
+         AND is_active = 1
+         AND id IN (${placeholders})`,
+      [claim.organisation_id, ...candidateIds],
+    );
+
+    if (candidateRows.length === 0) {
+      return { sent: false, recipientCount: 0 };
+    }
+
+    // Defense-in-depth Adjuster visibility guard (AGENTS.md §4.2): never email an Adjuster
+    // claim details for a claim they are not permitted to view.
+    const hasAdjusters = candidateRows.some((u) => u.role === 'ADJUSTER');
+    let assignedSet = new Set<string>();
+    let deciderSet = new Set<string>();
+
+    if (hasAdjusters) {
+      const [[assignedRows], [deciderRows]] = await Promise.all([
+        pool.execute<UserIdRow[]>(
+          `SELECT user_id
+           FROM claim_approver_assignments
+           WHERE organisation_id = ? AND claim_id = ? AND assessment_cycle = ?`,
+          [claim.organisation_id, claim.id, Number(claim.assessment_cycle)],
+        ),
+        pool.execute<UserIdRow[]>(
+          `SELECT user_id
+           FROM claim_decider_history
+           WHERE organisation_id = ? AND claim_id = ?`,
+          [claim.organisation_id, claim.id],
+        ),
+      ]);
+      assignedSet = new Set(assignedRows.map((r) => r.user_id));
+      deciderSet = new Set(deciderRows.map((r) => r.user_id));
+    }
+
+    const eligibleRecipients = candidateRows.filter((u) => {
+      if (u.role !== 'ADJUSTER') {
+        return true;
+      }
+      if (deciderSet.has(u.id)) {
+        return true;
+      }
+      if (
+        claim.status === 'IN_ASSESSMENT' &&
+        claim.acknowledged_by_user_id !== null &&
+        claim.acknowledged_by_user_id !== u.id &&
+        (claim.approver_group_type === 'ALL_ADJUSTERS' || assignedSet.has(u.id))
+      ) {
+        return true;
+      }
+      return false;
+    });
+
+    if (eligibleRecipients.length === 0) {
+      return { sent: false, recipientCount: 0 };
+    }
+
+    const subject = `[Heron Claims] You were mentioned on ${claim.claim_reference}`;
+    const excerpt =
+      data.commentBody.length > 1000
+        ? `${data.commentBody.slice(0, 1000)}…`
+        : data.commentBody;
+
+    const text = [
+      `Organisation: ${claim.org_name}`,
+      `${data.authorUserName} (${data.authorRole}) mentioned you in a comment on claim ${claim.claim_reference}.`,
+      ``,
+      `Claim Reference: ${claim.claim_reference}`,
+      `Status: ${claim.status}`,
+      `Policy Number: ${policyNo}`,
+      `Policyholder: ${holderName}`,
+      ``,
+      `Comment:`,
+      excerpt,
+      ``,
+      `Please sign in to Heron Claims to view and reply on claim ${claim.claim_reference}.`,
+    ].join('\n');
+
+    await sendNotificationEmail({
+      to: eligibleRecipients.map((r) => r.email),
+      subject,
+      text,
+      headers: {
+        'X-Heron-Notification-Type': 'CLAIM_COMMENT_MENTION',
+        'X-Heron-Claim-Reference': claim.claim_reference,
+      },
+    });
+
+    return { sent: true, recipientCount: eligibleRecipients.length };
   }
 
   // ACKNOWLEDGEMENT_OVERDUE -> all active ADMIN users in the organisation

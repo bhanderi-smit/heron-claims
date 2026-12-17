@@ -29,7 +29,7 @@ docker compose exec -T api-1 node dist/cli/seed-large.js
 | **Interactive API Docs (Swagger UI)** | `http://localhost:8080/docs` | Self-hosted interactive Public Partner API explorer |
 | **Load Balancer Probes** | `http://localhost:8080/health/live` & `/health/ready` | `X-Instance-Id` distributes across `api-1` and `api-2` |
 | **Prometheus Metrics** | `http://localhost:8080/metrics` | OpenMetrics/Prometheus text format (API, Socket.IO, BullMQ queues & worker totals; internal worker `:3001/metrics`) |
-| **Mailpit Email Catcher UI** | `http://localhost:8025` | Captures all 3 notification triggers locally (`:1025` SMTP) |
+| **Mailpit Email Catcher UI** | `http://localhost:8025` | Captures all notification emails locally (`:1025` SMTP), including `@mention` comment alerts |
 
 Check container health at any time:
 ```bash
@@ -117,7 +117,7 @@ Documented Partner endpoints (`Authorization: Bearer hc_live_...`, `120 req/min/
 All tests run inside Docker Compose against live `mysql`, `redis`, `s3`, `mailpit`, `api-1`, `api-2`, `worker`, and `nginx` containers (zero host Node.js required):
 
 ```bash
-# Run the full Vitest unit, integration, security, concurrency & real Mailpit/webhook suite (21 files, 97 tests)
+# Run the full Vitest unit, integration, security, concurrency & real Mailpit/webhook suite (23 files, 109 tests)
 docker compose --profile test run --rm --build test-runner
 ```
 
@@ -134,7 +134,7 @@ docker compose exec -T api-1 node dist/cli/benchmark-200k.js
 All **16 mandatory functional requirements** and **7 technical requirements** were prioritised and implemented end-to-end with real backing services (no mocked-only database/S3/SMTP shortcuts):
 - **Multi-API Load Balancing & Stateless Scale**: Nginx routes REST, Public API, OpenAPI, and health probes using `least_conn` with `proxy_next_upstream` failover across `api-1` and `api-2`, and routes `/socket.io/` via sticky `ip_hash` backed by `@socket.io/redis-adapter` + socket-keyed Redis presence hashes (`HDEL` on disconnect) so cross-instance live updates and viewer presence stay synchronized.
 - **Data Integrity & Concurrency**:
-  - 15 InnoDB tables (`utf8mb4_unicode_ci`) with monotonic RFC 9562 UUIDv7 `CHAR(36)` primary keys and 13 tuned composite indexes on `claims` for 200k+ scale.
+  - 16 InnoDB tables (`utf8mb4_unicode_ci`) with monotonic RFC 9562 UUIDv7 `CHAR(36)` primary keys and 14 tuned composite indexes on `claims` for 200k+ scale.
   - All financial calculations run in integer minor units (pence/cents) inside `server/src/domain/money.ts`; payment creation locks the claim row with `SELECT ... FOR UPDATE` inside a MySQL transaction, preventing overpayments even under concurrent API/Partner requests.
   - Every UI claim mutation validates `expectedVersion` (`claims.version`) and returns `409 VERSION_CONFLICT` with the latest claim snapshot so stale edits never overwrite another user's work.
 - **Security & Multi-Tenant Isolation**:
@@ -148,14 +148,12 @@ All **16 mandatory functional requirements** and **7 technical requirements** we
   - Async CSV exports (`POST /api/v1/claims/exports`) stream 2,000-row keyset cursor chunks through a Node `PassThrough` into `@aws-sdk/lib-storage` S3 multipart uploads (`~4s` for 200k rows with `< 80 MiB` worker RAM) and proxy downloads safely through Express (`GET /api/v1/exports/:id/download`).
 
 ### Optional Enhancements ("If You Have Time")
-In addition to all 16 mandatory requirements and 7 technical requirements, three optional operational enhancements have been implemented end-to-end:
-- **Webhook Delivery Log & Manual Replay (`ADMIN`)**: Expandable delivery log drawer per webhook on `/admin/webhooks` (`GET /api/v1/webhooks/:id/deliveries`, status/event filters, cursor pagination, DOB-sanitized payload preview) with a **Replay** button (`POST /api/v1/webhooks/:id/deliveries/:deliveryId/replay`) that validates active/SSRF status, preserves original delivery history, enqueues a fresh HMAC-SHA256 signed delivery, and logs `WEBHOOK_DELIVERY_REPLAYED`.
-- **Admin PDF Extraction Failures Queue & Retry (`ADMIN`)**: Dedicated `/admin/extraction-failures` page (`GET /api/v1/claims/extraction-failures`, backed by composite index `idx_claims_org_extraction_updated` for O(log N) lookups at 200k+ scale) and `POST /api/v1/claims/:id/retry-extraction` (plus inline Admin retry on Claim Detail) verifying S3 PDF existence, enforcing optimistic locking, incrementing `version`, re-enqueuing via version-scoped BullMQ `jobId` (`pdf-extract-<id>-v<version>`), auditing `CLAIM_EXTRACTION_RETRIED`, and updating live via Socket.IO.
-- **Prometheus `/metrics` Endpoint**: Standard Prometheus text exposition (`prom-client`) at `http://localhost:8080/metrics` (and internal `worker:3001/metrics`) covering Node.js runtime metrics, normalized low-cardinality HTTP request counters & latency histograms (never raw UUIDs), active Socket.IO connections, BullMQ queue depth gauges across all 5 queues, and worker job outcomes/durations (with optional `METRICS_AUTH_TOKEN` Bearer protection).
-
-Remaining optional enhancements intentionally deferred:
-1. Live dry-run preview of draft approval rules against existing claims (`DEF-1`).
-2. Claim comments with `@mentions` (`DEF-5`; `claim_comments` table already stores workflow comments).
+In addition to all 16 mandatory requirements and 7 technical requirements, **all 5 optional enhancements** from the brief have been implemented end-to-end:
+- **Live Dry-Run Preview of Draft Approval Rules (`ADMIN`, `DEF-1`)**: Read-only `POST /api/v1/approval-rules/preview` integrated into the Create/Edit rule modal on `/admin/approval-rules` (`Open Claims` vs `All Claims`, explicit preview + optional debounced auto-preview). Uses the exact shared domain rule engine, computes both direct matches and first-match-wins effective wins (accounting for higher-priority active rule shadowing and in-place `editingRuleId` edits), stays strictly DOB-free, and uses index-native bounded keyset scans (`10,000`-row cap in `2,000`-row chunks; `p95 ~69ms–132ms` on 200,000+ claims with zero filesorts).
+- **Webhook Delivery Log & Manual Replay (`ADMIN`, `DEF-2`)**: Expandable delivery log drawer per webhook on `/admin/webhooks` (`GET /api/v1/webhooks/:id/deliveries`, status/event filters, cursor pagination, DOB-sanitized payload preview) with a **Replay** button (`POST /api/v1/webhooks/:id/deliveries/:deliveryId/replay`) that validates active/SSRF status, preserves original delivery history, enqueues a fresh HMAC-SHA256 signed delivery, and logs `WEBHOOK_DELIVERY_REPLAYED`.
+- **Admin PDF Extraction Failures Queue & Retry (`ADMIN`, `DEF-3`)**: Dedicated `/admin/extraction-failures` page (`GET /api/v1/claims/extraction-failures`, backed by composite index `idx_claims_org_extraction_updated` for O(log N) lookups at 200k+ scale) and `POST /api/v1/claims/:id/retry-extraction` (plus inline Admin retry on Claim Detail) verifying S3 PDF existence, enforcing optimistic locking, incrementing `version`, re-enqueuing via version-scoped BullMQ `jobId` (`pdf-extract-<id>-v<version>`), auditing `CLAIM_EXTRACTION_RETRIED`, and updating live via Socket.IO.
+- **Prometheus `/metrics` Endpoint (`DEF-4`)**: Standard Prometheus text exposition (`prom-client`) at `http://localhost:8080/metrics` (and internal `worker:3001/metrics`) covering Node.js runtime metrics, normalized low-cardinality HTTP request counters & latency histograms (never raw UUIDs), active Socket.IO connections, BullMQ queue depth gauges across all 5 queues, and worker job outcomes/durations (with optional `METRICS_AUTH_TOKEN` Bearer protection).
+- **Claim Comments with `@mentions` (`DEF-5`)**: Unified Comments & Notes section on Claim Detail backed by `GET/POST /api/v1/claims/:id/comments`, normalized `claim_comment_mentions` table, and claim-scoped `GET /api/v1/claims/:id/mentionable-users` autocomplete (keeping `/api/v1/users` strictly `ADMIN`-only). Resolves structured + `@email`/`@Full Name` mentions, enforces Adjuster visibility (blocking restricted Adjusters from receiving mention emails to prevent claim-data leakage), sends DOB-free `CLAIM_COMMENT_MENTION` Mailpit emails, logs `CLAIM_COMMENT_ADDED` without bumping `claims.version`, and streams live `COMMENT_ADDED` Socket.IO updates across `api-1` and `api-2`.
 
 ### Local S3 Choice (SeaweedFS) & AWS Production Readiness
 - **SeaweedFS S3 Gateway (`chrislusf/seaweedfs:4.58`)**: Chosen for local Docker Compose S3 compatibility because official `minio/minio` images were removed from Docker Hub and `localstack/localstack` now requires an auth token (`LOCALSTACK_AUTH_TOKEN`), which would break zero-credential clean-Ubuntu evaluation. One-shot `s3-init` creates the `heron-claims` bucket idempotently via `@aws-sdk/client-s3`.

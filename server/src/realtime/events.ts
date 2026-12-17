@@ -27,7 +27,8 @@ export type ClaimEventKind =
   | 'INFO_RESPONDED'
   | 'REASSIGNED'
   | 'PAYMENT_RECORDED'
-  | 'SETTLED';
+  | 'SETTLED'
+  | 'COMMENT_ADDED';
 
 /**
  * Strictly DOB-free realtime claim event payload (E1, multi-tenant-security-review §3.6).

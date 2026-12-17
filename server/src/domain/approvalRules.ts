@@ -1,6 +1,7 @@
 import type {
   ApproverGroupType,
   ClaimPriority,
+  ClaimStatus,
   CoverType,
   RuleCombinator,
   RuleField,
@@ -12,6 +13,64 @@ import type {
 import { toMinorUnits } from './money.js';
 
 export const DEFAULT_FALLBACK_RULE_NAME = 'Default: 1 Adjuster (Normal)';
+export const PREVIEW_SCAN_LIMIT = 10_000;
+export const PREVIEW_CHUNK_SIZE = 2_000;
+
+export type ApprovalRulePreviewScope = 'OPEN' | 'ALL';
+
+export interface ApprovalRulePreviewClaimDto {
+  id: string;
+  claimReference: string;
+  status: ClaimStatus;
+  receivedAt: string;
+  incidentDate: string | null;
+  daysFromIncidentToReceipt: number | null;
+  typeOfLoss: TypeOfLoss | null;
+  amountClaimed: string | null;
+  coverType: CoverType | null;
+  policyNumber: string | null;
+  policyholderName: string | null;
+  wouldWin: boolean;
+  shadowedByRuleId: string | null;
+  shadowedByRuleName: string | null;
+  shadowedByRulePriorityOrder: number | null;
+}
+
+export interface ApprovalRulePreviewShadowRuleDto {
+  ruleId: string;
+  ruleName: string;
+  priorityOrder: number;
+  count: number;
+}
+
+export interface ApprovalRulePreviewResponseDto {
+  statusScope: ApprovalRulePreviewScope;
+  totalInScope: number;
+  scannedCount: number;
+  scanLimit: number;
+  isTruncated: boolean;
+  matchedCount: number;
+  effectiveWinCount: number;
+  shadowedCount: number;
+  estimatedMatchedTotal: number | null;
+  estimatedEffectiveWinTotal: number | null;
+  draftPriorityOrder: number;
+  draftIsActive: boolean;
+  draftOutcomeType: RuleOutcomeType;
+  higherPriorityActiveRulesCount: number;
+  shadowedByRules: ApprovalRulePreviewShadowRuleDto[];
+  sampleClaims: ApprovalRulePreviewClaimDto[];
+}
+
+export interface DraftRuleMatchOutcome {
+  matched: boolean;
+  wouldWin: boolean;
+  shadowedByRule: {
+    id: string;
+    name: string;
+    priorityOrder: number;
+  } | null;
+}
 
 export type RuleConditionValue = string | number | string[] | number[];
 
@@ -184,16 +243,29 @@ export function toEvaluableApprovalRule(row: ApprovalRuleRow): EvaluableApproval
   };
 }
 
+const localDateFormatterCache = new Map<string, Intl.DateTimeFormat>();
+
+function getLocalDateFormatter(timeZone: string): Intl.DateTimeFormat {
+  let formatter = localDateFormatterCache.get(timeZone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    });
+    if (localDateFormatterCache.size < 128) {
+      localDateFormatterCache.set(timeZone, formatter);
+    }
+  }
+  return formatter;
+}
+
 /**
  * Formats a UTC Date into YYYY-MM-DD local calendar date in the given IANA timezone.
  */
 export function localDateInTimezone(date: Date, timeZone: string): string {
-  const formatter = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  });
+  const formatter = getLocalDateFormatter(timeZone);
   const parts = formatter.formatToParts(date);
   let year = '';
   let month = '';
@@ -348,6 +420,62 @@ export function evaluateRuleCondition(
 }
 
 /**
+ * Evaluates a single rule's conditions + combinator against a claim context.
+ * Shared by both live workflow evaluation and DEF-1 draft rule dry-run preview.
+ */
+export function matchesApprovalRuleConditions(
+  combinator: RuleCombinator,
+  conditions: ReadonlyArray<RuleCondition>,
+  ctx: RuleEvaluationClaimContext,
+): boolean {
+  if (conditions.length === 0) {
+    return false;
+  }
+  return combinator === 'AND'
+    ? conditions.every((cond) => evaluateRuleCondition(cond, ctx))
+    : conditions.some((cond) => evaluateRuleCondition(cond, ctx));
+}
+
+/**
+ * DEF-1 pure dry-run evaluator for a single claim against a draft rule and the
+ * pre-sorted list of higher-priority active rules evaluated ahead of it.
+ */
+export function evaluateDraftRuleAgainstClaim(
+  draft: Pick<EvaluableApprovalRule, 'combinator' | 'conditions'>,
+  higherPriorityActiveRules: ReadonlyArray<EvaluableApprovalRule>,
+  ctx: RuleEvaluationClaimContext,
+): DraftRuleMatchOutcome {
+  const matched = matchesApprovalRuleConditions(draft.combinator, draft.conditions, ctx);
+  if (!matched) {
+    return {
+      matched: false,
+      wouldWin: false,
+      shadowedByRule: null,
+    };
+  }
+
+  for (const earlier of higherPriorityActiveRules) {
+    if (matchesApprovalRuleConditions(earlier.combinator, earlier.conditions, ctx)) {
+      return {
+        matched: true,
+        wouldWin: false,
+        shadowedByRule: {
+          id: earlier.id,
+          name: earlier.name,
+          priorityOrder: earlier.priorityOrder,
+        },
+      };
+    }
+  }
+
+  return {
+    matched: true,
+    wouldWin: true,
+    shadowedByRule: null,
+  };
+}
+
+/**
  * Pure deterministic ordered rule evaluator (E5):
  * - Considers only isActive = true rules, sorted ascending by priorityOrder (tie-breaker: id asc).
  * - First matching rule wins immediately.
@@ -362,12 +490,7 @@ export function evaluateApprovalRules(
     .sort((a, b) => a.priorityOrder - b.priorityOrder || a.id.localeCompare(b.id));
 
   for (const rule of orderedActive) {
-    const matched =
-      rule.combinator === 'AND'
-        ? rule.conditions.every((cond) => evaluateRuleCondition(cond, ctx))
-        : rule.conditions.some((cond) => evaluateRuleCondition(cond, ctx));
-
-    if (!matched) {
+    if (!matchesApprovalRuleConditions(rule.combinator, rule.conditions, ctx)) {
       continue;
     }
 

@@ -1,9 +1,12 @@
 import { useMutation } from '@tanstack/react-query';
-import { useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router';
 import { ApiError, apiFetch } from '../lib/api';
 import {
   APPROVER_GROUP_LABELS,
   CLAIM_PRIORITY_LABELS,
+  CLAIM_STATUS_LABELS,
+  CLAIM_STATUS_STYLES,
   COVER_TYPE_LABELS,
   COVER_TYPE_OPTIONS,
   RULE_FIELD_LABELS,
@@ -11,8 +14,11 @@ import {
   TYPE_OF_LOSS_LABELS,
   TYPE_OF_LOSS_OPTIONS,
 } from '../lib/claims';
+import { formatCurrencyAmount } from '../lib/timezones';
 import type {
   ApprovalRuleDto,
+  ApprovalRulePreviewDto,
+  ApprovalRulePreviewScope,
   ApproverGroupType,
   ClaimPriority,
   RuleCombinator,
@@ -32,6 +38,7 @@ interface ConditionDraft {
 
 interface ApprovalRuleModalProps {
   existingRule: ApprovalRuleDto | null;
+  nextPriorityOrder: number;
   eligibleUsers: UserDto[];
   currency: string;
   onClose: () => void;
@@ -88,8 +95,79 @@ function conditionToDraft(c: RuleCondition): ConditionDraft {
   };
 }
 
+function serializeConditionsDraft(
+  conditions: ReadonlyArray<ConditionDraft>,
+): { conditions: RuleCondition[]; error: null } | { conditions: null; error: string } {
+  if (conditions.length === 0) {
+    return { conditions: null, error: 'Add at least one condition.' };
+  }
+
+  const serializedConditions: RuleCondition[] = [];
+  for (let i = 0; i < conditions.length; i++) {
+    const c = conditions[i]!;
+    if (c.operator === 'IS_ONE_OF') {
+      if (isNumericField(c.field)) {
+        const parts = c.scalarValue
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (parts.length === 0) {
+          return {
+            conditions: null,
+            error: `Condition #${i + 1}: enter at least one comma-separated value.`,
+          };
+        }
+        if (c.field === 'days_from_incident_to_receipt') {
+          const nums = parts.map((p) => Number(p));
+          if (nums.some((n) => !Number.isInteger(n) || n < 0)) {
+            return {
+              conditions: null,
+              error: `Condition #${i + 1}: enter non-negative whole numbers.`,
+            };
+          }
+          serializedConditions.push({ field: c.field, operator: c.operator, value: nums });
+        } else {
+          serializedConditions.push({ field: c.field, operator: c.operator, value: parts });
+        }
+      } else {
+        if (c.multiValues.length === 0) {
+          return {
+            conditions: null,
+            error: `Condition #${i + 1}: select at least one option.`,
+          };
+        }
+        serializedConditions.push({
+          field: c.field,
+          operator: c.operator,
+          value: c.multiValues,
+        });
+      }
+    } else {
+      const trimmed = c.scalarValue.trim();
+      if (!trimmed) {
+        return { conditions: null, error: `Condition #${i + 1}: value is required.` };
+      }
+      if (c.field === 'days_from_incident_to_receipt') {
+        const num = Number(trimmed);
+        if (!Number.isInteger(num) || num < 0) {
+          return {
+            conditions: null,
+            error: `Condition #${i + 1}: enter a non-negative whole number of days.`,
+          };
+        }
+        serializedConditions.push({ field: c.field, operator: c.operator, value: num });
+      } else {
+        serializedConditions.push({ field: c.field, operator: c.operator, value: trimmed });
+      }
+    }
+  }
+
+  return { conditions: serializedConditions, error: null };
+}
+
 export function ApprovalRuleModal({
   existingRule,
+  nextPriorityOrder,
   eligibleUsers,
   currency,
   onClose,
@@ -127,6 +205,115 @@ export function ApprovalRuleModal({
   );
   const [denyReason, setDenyReason] = useState(existingRule?.denyReason ?? '');
   const [formError, setFormError] = useState<string | null>(null);
+
+  // DEF-1 Live Dry-Run Preview state
+  const [previewScope, setPreviewScope] = useState<ApprovalRulePreviewScope>('OPEN');
+  const [autoPreview, setAutoPreview] = useState(false);
+  const [previewResult, setPreviewResult] = useState<ApprovalRulePreviewDto | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [lastPreviewFingerprint, setLastPreviewFingerprint] = useState<string | null>(null);
+  const previewReqSeq = useRef(0);
+
+  const effectivePriorityOrder = existingRule?.priorityOrder ?? nextPriorityOrder;
+
+  const draftFingerprint = useMemo(
+    () =>
+      JSON.stringify({
+        combinator,
+        conditions,
+        outcomeType,
+        isActive,
+        previewScope,
+        effectivePriorityOrder,
+        editingRuleId: existingRule?.id ?? null,
+      }),
+    [
+      combinator,
+      conditions,
+      outcomeType,
+      isActive,
+      previewScope,
+      effectivePriorityOrder,
+      existingRule?.id,
+    ],
+  );
+
+  const isPreviewStale =
+    previewResult !== null && lastPreviewFingerprint !== null && lastPreviewFingerprint !== draftFingerprint;
+
+  const previewMutation = useMutation({
+    mutationFn: async (args: {
+      payload: Record<string, unknown>;
+      fingerprint: string;
+      seq: number;
+    }) => {
+      const res = await apiFetch<{ preview: ApprovalRulePreviewDto }>(
+        '/api/v1/approval-rules/preview',
+        {
+          method: 'POST',
+          body: args.payload,
+        },
+      );
+      return { preview: res.preview, fingerprint: args.fingerprint, seq: args.seq };
+    },
+    onSuccess: (res) => {
+      if (res.seq !== previewReqSeq.current) return;
+      setPreviewError(null);
+      setPreviewResult(res.preview);
+      setLastPreviewFingerprint(res.fingerprint);
+    },
+    onError: (err, vars) => {
+      if (vars.seq !== previewReqSeq.current) return;
+      setPreviewError(
+        err instanceof ApiError ? err.message : 'Failed to preview matching claims.',
+      );
+    },
+  });
+
+  const runPreview = (overrideScope?: ApprovalRulePreviewScope) => {
+    const scope = overrideScope ?? previewScope;
+    const serialized = serializeConditionsDraft(conditions);
+    if (!serialized.conditions) {
+      setPreviewError(serialized.error);
+      return;
+    }
+    setPreviewError(null);
+    const seq = ++previewReqSeq.current;
+    const fp = JSON.stringify({
+      combinator,
+      conditions,
+      outcomeType,
+      isActive,
+      previewScope: scope,
+      effectivePriorityOrder,
+      editingRuleId: existingRule?.id ?? null,
+    });
+    previewMutation.mutate({
+      seq,
+      fingerprint: fp,
+      payload: {
+        combinator,
+        conditions: serialized.conditions,
+        outcomeType,
+        isActive,
+        priorityOrder: effectivePriorityOrder,
+        ...(existingRule ? { editingRuleId: existingRule.id } : {}),
+        statusScope: scope,
+        sampleLimit: 10,
+      },
+    });
+  };
+
+  useEffect(() => {
+    if (!autoPreview) return;
+    const serialized = serializeConditionsDraft(conditions);
+    if (!serialized.conditions) return;
+    const timer = window.setTimeout(() => {
+      runPreview();
+    }, 500);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoPreview, draftFingerprint]);
 
   const saveMutation = useMutation({
     mutationFn: (payload: Record<string, unknown>) =>
@@ -199,63 +386,12 @@ export function ApprovalRuleModal({
       setFormError('Rule name is required.');
       return;
     }
-    if (conditions.length === 0) {
-      setFormError('Add at least one condition.');
+    const serialized = serializeConditionsDraft(conditions);
+    if (!serialized.conditions) {
+      setFormError(serialized.error);
       return;
     }
-
-    const serializedConditions: RuleCondition[] = [];
-    for (let i = 0; i < conditions.length; i++) {
-      const c = conditions[i]!;
-      if (c.operator === 'IS_ONE_OF') {
-        if (isNumericField(c.field)) {
-          const parts = c.scalarValue
-            .split(',')
-            .map((s) => s.trim())
-            .filter(Boolean);
-          if (parts.length === 0) {
-            setFormError(`Condition #${i + 1}: enter at least one comma-separated value.`);
-            return;
-          }
-          if (c.field === 'days_from_incident_to_receipt') {
-            const nums = parts.map((p) => Number(p));
-            if (nums.some((n) => !Number.isInteger(n) || n < 0)) {
-              setFormError(`Condition #${i + 1}: enter non-negative whole numbers.`);
-              return;
-            }
-            serializedConditions.push({ field: c.field, operator: c.operator, value: nums });
-          } else {
-            serializedConditions.push({ field: c.field, operator: c.operator, value: parts });
-          }
-        } else {
-          if (c.multiValues.length === 0) {
-            setFormError(`Condition #${i + 1}: select at least one option.`);
-            return;
-          }
-          serializedConditions.push({
-            field: c.field,
-            operator: c.operator,
-            value: c.multiValues,
-          });
-        }
-      } else {
-        const trimmed = c.scalarValue.trim();
-        if (!trimmed) {
-          setFormError(`Condition #${i + 1}: value is required.`);
-          return;
-        }
-        if (c.field === 'days_from_incident_to_receipt') {
-          const num = Number(trimmed);
-          if (!Number.isInteger(num) || num < 0) {
-            setFormError(`Condition #${i + 1}: enter a non-negative whole number of days.`);
-            return;
-          }
-          serializedConditions.push({ field: c.field, operator: c.operator, value: num });
-        } else {
-          serializedConditions.push({ field: c.field, operator: c.operator, value: trimmed });
-        }
-      }
-    }
+    const serializedConditions = serialized.conditions;
 
     if (outcomeType === 'AUTO_DENY') {
       if (!denyReason.trim()) {
@@ -300,7 +436,7 @@ export function ApprovalRuleModal({
       aria-modal="true"
       aria-labelledby="rule-modal-title"
     >
-      <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
+      <div className="max-h-[92vh] w-full max-w-3xl overflow-y-auto rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
         <div className="flex items-start justify-between gap-4 border-b border-slate-100 pb-4">
           <div>
             <h2 id="rule-modal-title" className="text-lg font-bold text-slate-900">
@@ -655,6 +791,253 @@ export function ApprovalRuleModal({
                         })}
                       </div>
                     )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* DEF-1 Live Dry-Run Preview Panel */}
+          <div className="space-y-3 rounded-lg border border-sky-200 bg-sky-50/40 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-semibold text-slate-900">
+                  Dry-Run Rule Preview (Position #{effectivePriorityOrder})
+                </h3>
+                <p className="text-[11px] text-slate-600">
+                  Test this draft rule read-only against existing claims and check first-match-wins precedence.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex overflow-hidden rounded-md border border-slate-300 bg-white text-[11px] font-medium">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPreviewScope('OPEN');
+                      if (previewResult) runPreview('OPEN');
+                    }}
+                    className={`cursor-pointer px-2.5 py-1 transition ${
+                      previewScope === 'OPEN'
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    Open Claims
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPreviewScope('ALL');
+                      if (previewResult) runPreview('ALL');
+                    }}
+                    className={`cursor-pointer border-l border-slate-300 px-2.5 py-1 transition ${
+                      previewScope === 'ALL'
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    All Claims
+                  </button>
+                </div>
+
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={autoPreview}
+                    onChange={(e) => setAutoPreview(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-slate-300"
+                  />
+                  Auto-preview
+                </label>
+
+                <button
+                  type="button"
+                  disabled={previewMutation.isPending}
+                  onClick={() => runPreview()}
+                  className="cursor-pointer rounded-md bg-sky-800 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+                >
+                  {previewMutation.isPending ? 'Previewing…' : 'Preview Matching Claims'}
+                </button>
+              </div>
+            </div>
+
+            {previewError && (
+              <div
+                role="alert"
+                className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
+              >
+                {previewError}
+              </div>
+            )}
+
+            {isPreviewStale && (
+              <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-1.5 text-[11px] text-amber-800">
+                Rule conditions or scope changed since the last preview. Click{' '}
+                <strong>Preview Matching Claims</strong> to refresh.
+              </div>
+            )}
+
+            {previewResult && (
+              <div className="space-y-3">
+                {!previewResult.draftIsActive && (
+                  <div className="rounded-md border border-slate-200 bg-white px-3 py-1.5 text-[11px] text-slate-600">
+                    Note: this draft is currently toggled <strong>Inactive</strong>. Counts below
+                    show what would match if enabled at position #{previewResult.draftPriorityOrder}.
+                  </div>
+                )}
+
+                {previewResult.isTruncated && (
+                  <div className="rounded-md border border-sky-200 bg-white px-3 py-1.5 text-[11px] text-sky-900">
+                    <strong>Large dataset preview:</strong> Evaluated the{' '}
+                    <strong>{previewResult.scannedCount.toLocaleString()}</strong> most recent
+                    claims out of{' '}
+                    <strong>{previewResult.totalInScope.toLocaleString()}</strong> in scope
+                    (bounded for fast performance).
+                    {previewResult.estimatedEffectiveWinTotal !== null && (
+                      <>
+                        {' '}
+                        Estimated full-scope effective wins:{' '}
+                        <strong>
+                          ~{previewResult.estimatedEffectiveWinTotal.toLocaleString()}
+                        </strong>
+                        .
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {/* Summary KPI cards */}
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <div className="rounded-lg border border-slate-200 bg-white p-2.5">
+                    <div className="text-[10px] font-semibold tracking-wide text-slate-500 uppercase">
+                      Direct Rule Matches
+                    </div>
+                    <div className="mt-0.5 font-mono text-lg font-bold text-slate-900">
+                      {previewResult.matchedCount.toLocaleString()}
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      of {previewResult.scannedCount.toLocaleString()} scanned
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-2.5">
+                    <div className="text-[10px] font-semibold tracking-wide text-emerald-800 uppercase">
+                      Effective Wins (First-Match)
+                    </div>
+                    <div className="mt-0.5 font-mono text-lg font-bold text-emerald-900">
+                      {previewResult.effectiveWinCount.toLocaleString()}
+                    </div>
+                    <div className="text-[11px] text-emerald-700">
+                      {previewResult.higherPriorityActiveRulesCount === 0
+                        ? 'No earlier active rules'
+                        : `After ${previewResult.higherPriorityActiveRulesCount} earlier active rule(s)`}
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-2.5">
+                    <div className="text-[10px] font-semibold tracking-wide text-amber-800 uppercase">
+                      Shadowed by Earlier Rules
+                    </div>
+                    <div className="mt-0.5 font-mono text-lg font-bold text-amber-900">
+                      {previewResult.shadowedCount.toLocaleString()}
+                    </div>
+                    <div className="text-[11px] text-amber-700">
+                      Matched, but an earlier rule wins
+                    </div>
+                  </div>
+                </div>
+
+                {previewResult.shadowedByRules.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-amber-900">
+                    <span className="font-semibold">Shadowed by:</span>
+                    {previewResult.shadowedByRules.map((s) => (
+                      <span
+                        key={s.ruleId}
+                        className="rounded-full border border-amber-300 bg-amber-100/80 px-2 py-0.5 font-medium"
+                      >
+                        #{s.priorityOrder} {s.ruleName} ({s.count.toLocaleString()})
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {previewResult.sampleClaims.length === 0 ? (
+                  <p className="rounded-md border border-dashed border-slate-300 bg-white px-3 py-3 text-center text-xs text-slate-500">
+                    No claims in the scanned{' '}
+                    {previewResult.statusScope === 'OPEN' ? 'open' : 'organisation'} set matched
+                    these draft conditions.
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+                    <table className="min-w-full divide-y divide-slate-200 text-left text-[11px]">
+                      <thead className="bg-slate-50 text-[10px] font-semibold text-slate-600 uppercase">
+                        <tr>
+                          <th className="px-2.5 py-1.5">Claim</th>
+                          <th className="px-2.5 py-1.5">Status</th>
+                          <th className="px-2.5 py-1.5">Amount</th>
+                          <th className="px-2.5 py-1.5">Loss / Cover</th>
+                          <th className="px-2.5 py-1.5">Days</th>
+                          <th className="px-2.5 py-1.5">Precedence</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {previewResult.sampleClaims.map((c) => (
+                          <tr key={c.id} className="hover:bg-slate-50/70">
+                            <td className="px-2.5 py-1.5 font-mono font-semibold">
+                              <Link
+                                to={`/claims/${c.id}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-sky-700 hover:underline"
+                              >
+                                {c.claimReference}
+                              </Link>
+                            </td>
+                            <td className="px-2.5 py-1.5">
+                              <span
+                                className={`inline-flex rounded-full border px-1.5 py-0.5 text-[10px] font-semibold ${CLAIM_STATUS_STYLES[c.status]}`}
+                              >
+                                {CLAIM_STATUS_LABELS[c.status]}
+                              </span>
+                            </td>
+                            <td className="px-2.5 py-1.5 font-mono text-slate-800">
+                              {c.amountClaimed !== null
+                                ? formatCurrencyAmount(c.amountClaimed, currency)
+                                : '—'}
+                            </td>
+                            <td className="px-2.5 py-1.5 text-slate-700">
+                              <div>
+                                {c.typeOfLoss ? TYPE_OF_LOSS_LABELS[c.typeOfLoss] : '—'}
+                              </div>
+                              <div className="text-[10px] text-slate-500">
+                                {c.coverType ? COVER_TYPE_LABELS[c.coverType] : 'Unlinked policy'}
+                              </div>
+                            </td>
+                            <td className="px-2.5 py-1.5 font-mono text-slate-600">
+                              {c.daysFromIncidentToReceipt !== null
+                                ? `${c.daysFromIncidentToReceipt}d`
+                                : '—'}
+                            </td>
+                            <td className="px-2.5 py-1.5">
+                              {c.wouldWin ? (
+                                <span className="inline-flex rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">
+                                  Would Win
+                                </span>
+                              ) : (
+                                <span
+                                  className="inline-flex rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-900"
+                                  title={`Shadowed by #${c.shadowedByRulePriorityOrder} ${c.shadowedByRuleName}`}
+                                >
+                                  Shadowed by #{c.shadowedByRulePriorityOrder}{' '}
+                                  {c.shadowedByRuleName}
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                   </div>
                 )}
               </div>

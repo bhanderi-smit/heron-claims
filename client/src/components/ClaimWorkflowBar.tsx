@@ -5,8 +5,6 @@ import {
   APPROVER_GROUP_LABELS,
   CLAIM_PRIORITY_LABELS,
   CLAIM_PRIORITY_STYLES,
-  COMMENT_TYPE_LABELS,
-  COMMENT_TYPE_STYLES,
   formatDateTimeInTz,
 } from '../lib/claims';
 import { formatCurrencyAmount } from '../lib/timezones';
@@ -771,34 +769,6 @@ export function ClaimWorkflowBar({
           </div>
         )}
       </div>
-
-      {/* Comments & Info-Request Thread */}
-      {claim.comments.length > 0 && (
-        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
-          <h3 className="text-sm font-semibold text-slate-900">
-            Comments &amp; Information Requests ({claim.comments.length})
-          </h3>
-          <ul className="mt-3 space-y-2.5">
-            {claim.comments.map((c) => (
-              <li key={c.id} className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-xs">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span
-                      className={`inline-flex rounded-full border px-2 py-0.5 text-[10px] font-semibold ${COMMENT_TYPE_STYLES[c.commentType]}`}
-                    >
-                      {COMMENT_TYPE_LABELS[c.commentType]}
-                    </span>
-                    <span className="font-semibold text-slate-900">{c.authorName}</span>
-                    <span className="text-slate-500">({c.authorRole})</span>
-                  </div>
-                  <span className="text-slate-500">{formatDateTimeInTz(c.createdAt, displayTz)}</span>
-                </div>
-                <p className="mt-1.5 whitespace-pre-wrap text-slate-800">{c.body}</p>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
 
       {showReassignModal && (
         <ReassignApproversModal

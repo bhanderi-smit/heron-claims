@@ -9,6 +9,7 @@ import type {
   TypeOfLoss,
   UserRole,
 } from './enums.js';
+import type { ClaimCommentMentionDto } from './mentions.js';
 import { toPolicyDto, type PolicyDto, type PolicyRow } from './policyDto.js';
 
 export type ExtractedFieldSource = 'LABELLED' | 'UNLABELLED' | 'INFERRED' | 'FALLBACK' | 'MISSING';
@@ -183,6 +184,14 @@ export interface ClaimCommentRow {
   created_at: Date | string;
 }
 
+export interface ClaimCommentMentionRow {
+  comment_id: string;
+  mentioned_user_id: string;
+  full_name: string;
+  email: string;
+  role: UserRole;
+}
+
 export interface ClaimCommentDto {
   id: string;
   commentType: CommentType;
@@ -190,6 +199,7 @@ export interface ClaimCommentDto {
   authorName: string;
   authorRole: UserRole;
   body: string;
+  mentions: ClaimCommentMentionDto[];
   createdAt: string;
 }
 
@@ -511,7 +521,10 @@ export function toClaimAssignedApproverDto(
   };
 }
 
-export function toClaimCommentDto(row: ClaimCommentRow): ClaimCommentDto {
+export function toClaimCommentDto(
+  row: ClaimCommentRow,
+  mentions: ClaimCommentMentionDto[] = [],
+): ClaimCommentDto {
   return {
     id: row.id,
     commentType: row.comment_type,
@@ -519,8 +532,26 @@ export function toClaimCommentDto(row: ClaimCommentRow): ClaimCommentDto {
     authorName: row.author_name,
     authorRole: row.author_role,
     body: row.body,
+    mentions,
     createdAt: toIsoString(row.created_at),
   };
+}
+
+export function groupCommentMentionsByCommentId(
+  rows: ReadonlyArray<ClaimCommentMentionRow>,
+): Map<string, ClaimCommentMentionDto[]> {
+  const map = new Map<string, ClaimCommentMentionDto[]>();
+  for (const r of rows) {
+    const list = map.get(r.comment_id) ?? [];
+    list.push({
+      userId: r.mentioned_user_id,
+      fullName: r.full_name,
+      email: r.email,
+      role: r.role,
+    });
+    map.set(r.comment_id, list);
+  }
+  return map;
 }
 
 export function toClaimPaymentDto(row: ClaimPaymentRow): ClaimPaymentDto {
@@ -594,6 +625,7 @@ export interface ClaimDetailCollections {
   assignedApproverRows?: ClaimAssignedApproverRow[];
   paymentRows?: ClaimPaymentRow[];
   commentRows?: ClaimCommentRow[];
+  commentMentionRows?: ClaimCommentMentionRow[];
   activeViewers?: ClaimActiveViewerDto[];
 }
 
@@ -604,6 +636,9 @@ export function toClaimDetailDto(
   now: Date = new Date(),
 ): ClaimDetailDto {
   const currentCycle = Number(row.assessment_cycle);
+  const mentionsByCommentId = groupCommentMentionsByCommentId(
+    collections.commentMentionRows ?? [],
+  );
   return {
     ...toClaimSummaryDto(row, actorRole, now),
     extractedText: row.extracted_text,
@@ -611,7 +646,9 @@ export function toClaimDetailDto(
     approvals: (collections.approvalRows ?? []).map((r) => toClaimApprovalDto(r, currentCycle)),
     assignedApprovers: (collections.assignedApproverRows ?? []).map(toClaimAssignedApproverDto),
     payments: (collections.paymentRows ?? []).map(toClaimPaymentDto),
-    comments: (collections.commentRows ?? []).map(toClaimCommentDto),
+    comments: (collections.commentRows ?? []).map((c) =>
+      toClaimCommentDto(c, mentionsByCommentId.get(c.id) ?? []),
+    ),
     activeViewers: collections.activeViewers ?? [],
   };
 }

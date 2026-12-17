@@ -5,6 +5,7 @@ import { useForm } from 'react-hook-form';
 import { Link, useParams } from 'react-router';
 import { z } from 'zod';
 import { ActiveViewersBar } from '../components/ActiveViewersBar';
+import { ClaimCommentsSection } from '../components/ClaimCommentsSection';
 import { ClaimPaymentsCard } from '../components/ClaimPaymentsCard';
 import { ClaimWorkflowBar } from '../components/ClaimWorkflowBar';
 import { useAuth } from '../context/AuthContext';
@@ -541,6 +542,31 @@ export function ClaimDetailPage() {
           }}
         />
       )}
+
+      {/* Comments & @mentions Section (DEF-5) */}
+      <ClaimCommentsSection
+        claimId={claim.id}
+        comments={claim.comments}
+        displayTz={displayTz}
+        onCommentAdded={(newComment) => {
+          queryClient.setQueryData<{ claim: ClaimDetailDto } | undefined>(
+            ['claim', id],
+            (prev) => {
+              if (!prev) return prev;
+              if (prev.claim.comments.some((c) => c.id === newComment.id)) {
+                return prev;
+              }
+              return {
+                claim: {
+                  ...prev.claim,
+                  comments: [...prev.claim.comments, newComment],
+                },
+              };
+            },
+          );
+          void queryClient.invalidateQueries({ queryKey: ['claim', id] });
+        }}
+      />
 
       {/* Workspace Tabs: Review & Details vs. Sanitized Claim History */}
       <div className="border-b border-slate-200">

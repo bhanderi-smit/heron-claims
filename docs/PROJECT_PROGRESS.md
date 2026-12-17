@@ -1,6 +1,6 @@
 # Heron Claims — Project Progress & Milestone Roadmap (M0–M7)
 
-> **Current Phase**: `Deferred Backlog Batch 1 (DEF-2, DEF-3, DEF-4) — Approved by User`
+> **Current Phase**: `All Mandatory Milestones (M0–M7.3) & All Deferred Backlog Items (DEF-1–DEF-5) — Approved by User`
 > **Authoritative Inputs**: `docs/ASSIGNMENT.md`, `samples/`, `docs/ARCHITECTURE.md`, `docs/DECISIONS.md`, `docs/REQUIREMENTS_TRACEABILITY.md`
 > **Rule**: M0 is approved (`2026-12-16`). Every post-M0 feature (`M1.1`–`M7.3`, or approved milestone pair) MUST still stop at Step 4 for Implementation Plan & Dependency Approval before coding.
 
@@ -405,14 +405,20 @@ Per `docs/ASSIGNMENT.md` ("If you have time"), these 5 optional enhancements wer
 
 | Deferred ID | Optional Enhancement (`docs/ASSIGNMENT.md`) | Status & Verification Evidence |
 |---|---|---|
-| **DEF-1** | Previewing which existing claims a draft approval rule would match before saving it | `[ ]` Deferred — rule evaluator in `server/src/domain/` ready for read-only dry-run query. |
+| **DEF-1** | Previewing which existing claims a draft approval rule would match before saving it | `[x]` Approved by User (`2026-12-17`) — `POST /api/v1/approval-rules/preview` (`ADMIN` only, read-only, DOB-free, cross-org `editingRuleId` `404`), shared `matchesApprovalRuleConditions` / `evaluateDraftRuleAgainstClaim` engine with first-match-wins shadowing & in-place edit support, bounded `10,000`-row index-native keyset scans (`FORCE INDEX`, zero filesorts, `OPEN` `p95 = 132.3ms` / `ALL` `p95 = 68.6ms–105.7ms` at `200,011` claims), and interactive Dry-Run Preview panel inside `ApprovalRuleModal.tsx`. |
 | **DEF-2** | Webhook delivery log UI with manual replay button | `[x]` Approved by User (`2026-12-17`) — `GET /api/v1/webhooks/:id/deliveries` (status/eventType filters, keyset cursor, recursive DOB sanitization, cross-org `404`), `POST /api/v1/webhooks/:id/deliveries/:deliveryId/replay` (new auditable delivery row, `422 WEBHOOK_INACTIVE` if paused, SSRF re-validation, `WEBHOOK_DELIVERY_REPLAYED` audit, fresh HMAC-SHA256 signing), expandable `WebhookDeliveryLogPanel` on `/admin/webhooks` with auto-dismiss/closeable notices. |
 | **DEF-3** | Admin view of PDF processing failures with retry action | `[x]` Approved by User (`2026-12-17`) — migration `20261217000002_add_claims_extraction_status_index.ts` (`idx_claims_org_extraction_updated`, verified `type=ref`, `rows=1`, `Using index` at `200,009` claims), `GET /api/v1/claims/extraction-failures` (`ADMIN` only, DOB-free), `POST /api/v1/claims/:id/retry-extraction` (`409 VERSION_CONFLICT`, `422 EXTRACTION_NOT_FAILED`/`SOURCE_PDF_MISSING`, version-scoped BullMQ `jobId` `pdf-extract-<id>-v<version>`, `CLAIM_EXTRACTION_RETRIED` audit, Socket.IO `claim:updated`), dedicated `/admin/extraction-failures` page (live Socket.IO banner feedback + auto-dismiss/close) + Claim Detail Admin retry button. |
 | **DEF-4** | Prometheus `/metrics` endpoint | `[x]` Approved by User (`2026-12-17`) — `prom-client@^15.1.3`, `GET /metrics` via Nginx `location = /metrics` + internal `worker:3001/metrics` (`text/plain; version=0.0.4`), Node runtime metrics, normalized Express 5 route labels (`withMetricsMount`, zero UUIDs), Socket.IO active connections gauge, 5-queue BullMQ depth gauges, worker job counters/histograms + Redis cluster totals, optional `METRICS_AUTH_TOKEN`. |
-| **DEF-5** | Claim comments with `@mentions` | `[ ]` Deferred — `claim_comments` table ready for mention parsing + notification hook. |
+| **DEF-5** | Claim comments with `@mentions` | `[x]` Approved by User (`2026-12-17`) — migration `20261217000003_add_claim_comment_mentions.ts` (`claim_comment_mentions`), `GET/POST /api/v1/claims/:id/comments`, `GET /api/v1/claims/:id/mentionable-users` (keeping `/api/v1/users` `ADMIN`-only), deterministic `@email`/`@Full Name` + structured `mentionedUserIds` resolution, Adjuster claim-visibility guard (`excludedMentions`, zero email leakage), DOB-free `CLAIM_COMMENT_MENTION` Mailpit email worker, DOB-free `CLAIM_COMMENT_ADDED` audit without bumping `claims.version`, live Socket.IO `COMMENT_ADDED` fanout across `api-1`/`api-2`, and `ClaimCommentsSection.tsx` keyboard/click `@` autocomplete UI. |
 
 - **Batch 1 Verification Log (`2026-12-17`)**:
   - `docker compose up -d --build --wait`: exited `0`; `migrate` applied `20261217000002_add_claims_extraction_status_index.ts`; all 8 runtime services `Up (healthy)`.
   - `docker compose --profile test run --rm --build test-runner`: **21 test files, 97/97 tests passed** in `6.22s` (`tests/unit/def-batch1-metrics-and-schemas.test.ts` + real Docker `tests/integration/def-batch1-webhooks-extraction-metrics.test.ts`).
   - Live 200k `EXPLAIN` (`heron-home-uk`, `200,009` claims): `type=ref`, `key=idx_claims_org_extraction_updated`, `rows=1`, `Extra=Using index`.
   - Live HTTP checks: `/metrics` (`200 text/plain; version=0.0.4`), `worker:3001/metrics` (`200`), `/health/live`, `/health/ready`, `/openapi.json`, `/docs/`, `/admin/webhooks`, `/admin/extraction-failures` all `200`; `docs/ASSIGNMENT.md` and `samples/` untouched.
+
+- **Batch 2 Verification Log (`2026-12-17`)**:
+  - `docker compose up -d --build --wait`: exited `0` (`11s`); `migrate` applied `20261217000003_add_claim_comment_mentions.ts` (16 InnoDB tables); all 8 runtime services `Up (healthy)`.
+  - `docker compose --profile test run --rm --build test-runner`: **23 test files, 109/109 tests passed** in `6.58s` (`tests/unit/def-batch2-preview-and-mentions.test.ts` + real Docker `tests/integration/def-batch2-preview-and-comments.test.ts`).
+  - Live 200k preview benchmark & MySQL `EXPLAIN` (`heron-home-uk`, `200,011` claims): zero filesorts (`type=range`, `Using where; Using index`), `OPEN` `p95 = 132.3ms`, `ALL` `p95 = 68.6ms–105.7ms` (`scanned: 10,000`, `isTruncated: true`).
+  - Live `/metrics` verified `0` UUID leaks with exact normalized routes (`/api/v1/approval-rules/preview`, `/api/v1/claims/:id/comments`, `/api/v1/claims/:id/mentionable-users`); SPA routes `/admin/approval-rules` & `/claims` return `200`; `docs/ASSIGNMENT.md` and `samples/` untouched.

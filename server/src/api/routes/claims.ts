@@ -7,11 +7,15 @@ import {
   type RuleEvaluationResult,
 } from '../../domain/approvalRules.js';
 import {
+  groupCommentMentionsByCommentId,
+  toClaimCommentDto,
   toClaimDetailDto,
   toClaimSummaryDto,
   type ClaimApprovalRow,
   type ClaimAssignedApproverRow,
   type ClaimAuditRow,
+  type ClaimCommentDto,
+  type ClaimCommentMentionRow,
   type ClaimCommentRow,
   type ClaimDetailDto,
   type ClaimJoinedRow,
@@ -23,14 +27,22 @@ import { buildClaimVisibilityWhere, type ClaimVisibilityActor } from '../../doma
 import { decodeTimestampIdCursor, encodeTimestampIdCursor } from '../../domain/cursor.js';
 import { calculateAcknowledgementDeadline } from '../../domain/deadlines.js';
 import type { ClaimStatus, CoverType, DecisionType, ExtractionStatus, UserRole } from '../../domain/enums.js';
+import {
+  extractMentionedUsersFromText,
+  type ActiveOrgUserForMention,
+  type ExcludedMentionDto,
+  type MentionableUserDto,
+} from '../../domain/mentions.js';
 import { calculateAmountPayable, fromMinorUnits, toMinorUnits } from '../../domain/money.js';
 import {
   acknowledgeClaimSchema,
   approveClaimSchema,
+  createClaimCommentSchema,
   createClaimExportSchema,
   denyClaimSchema,
   listClaimsQuerySchema,
   listExtractionFailuresQuerySchema,
+  mentionableUsersQuerySchema,
   patchClaimSchema,
   reassignApproversSchema,
   recordPaymentSchema,
@@ -77,7 +89,27 @@ type ClaimApprovalQueryRow = ClaimApprovalRow & RowDataPacket;
 type ClaimAssignedApproverQueryRow = ClaimAssignedApproverRow & RowDataPacket;
 type ClaimPaymentQueryRow = ClaimPaymentRow & RowDataPacket;
 type ClaimCommentQueryRow = ClaimCommentRow & RowDataPacket;
+type ClaimCommentMentionQueryRow = ClaimCommentMentionRow & RowDataPacket;
 type ApprovalRuleQueryRow = ApprovalRuleRow & RowDataPacket;
+
+interface ActiveOrgUserRow extends RowDataPacket {
+  id: string;
+  full_name: string;
+  email: string;
+  role: UserRole;
+}
+
+interface ClaimVisibilityMetadata {
+  id: string;
+  organisation_id: string;
+  claim_reference: string;
+  status: ClaimStatus;
+  acknowledged_by_user_id: string | null;
+  approver_group_type: ClaimJoinedRow['approver_group_type'];
+  assessment_cycle: number;
+}
+
+type ClaimVisibilityMetadataRow = ClaimVisibilityMetadata & RowDataPacket;
 
 interface IdRow extends RowDataPacket {
   id: string;
@@ -313,17 +345,29 @@ async function fetchClaimDetailForActor(
     [actor.organisationId, claimRow.id, Number(claimRow.assessment_cycle)],
   );
 
-  const [commentRows] = await executor.execute<ClaimCommentQueryRow[]>(
-    `SELECT
-       cc.id, cc.comment_type, cc.author_user_id,
-       u.full_name AS author_name, u.role AS author_role,
-       cc.body, cc.created_at
-     FROM claim_comments cc
-     JOIN users u ON u.id = cc.author_user_id
-     WHERE cc.organisation_id = ? AND cc.claim_id = ?
-     ORDER BY cc.created_at ASC, cc.id ASC`,
-    [actor.organisationId, claimRow.id],
-  );
+  const [[commentRows], [commentMentionRows]] = await Promise.all([
+    executor.execute<ClaimCommentQueryRow[]>(
+      `SELECT
+         cc.id, cc.comment_type, cc.author_user_id,
+         u.full_name AS author_name, u.role AS author_role,
+         cc.body, cc.created_at
+       FROM claim_comments cc
+       JOIN users u ON u.id = cc.author_user_id
+       WHERE cc.organisation_id = ? AND cc.claim_id = ?
+       ORDER BY cc.created_at ASC, cc.id ASC`,
+      [actor.organisationId, claimRow.id],
+    ),
+    executor.execute<ClaimCommentMentionQueryRow[]>(
+      `SELECT
+         ccm.comment_id, ccm.mentioned_user_id,
+         u.full_name, u.email, u.role
+       FROM claim_comment_mentions ccm
+       JOIN users u ON u.id = ccm.mentioned_user_id
+       WHERE ccm.organisation_id = ? AND ccm.claim_id = ?
+       ORDER BY u.full_name ASC, u.id ASC`,
+      [actor.organisationId, claimRow.id],
+    ),
+  ]);
 
   const [paymentRows] = await executor.execute<ClaimPaymentQueryRow[]>(
     `SELECT
@@ -349,8 +393,88 @@ async function fetchClaimDetailForActor(
     assignedApproverRows,
     paymentRows,
     commentRows,
+    commentMentionRows,
     activeViewers,
   });
+}
+
+async function loadClaimCommentsWithMentions(
+  executor: Pool | PoolConnection,
+  organisationId: string,
+  claimId: string,
+): Promise<ClaimCommentDto[]> {
+  const [[commentRows], [commentMentionRows]] = await Promise.all([
+    executor.execute<ClaimCommentQueryRow[]>(
+      `SELECT
+         cc.id, cc.comment_type, cc.author_user_id,
+         u.full_name AS author_name, u.role AS author_role,
+         cc.body, cc.created_at
+       FROM claim_comments cc
+       JOIN users u ON u.id = cc.author_user_id
+       WHERE cc.organisation_id = ? AND cc.claim_id = ?
+       ORDER BY cc.created_at ASC, cc.id ASC`,
+      [organisationId, claimId],
+    ),
+    executor.execute<ClaimCommentMentionQueryRow[]>(
+      `SELECT
+         ccm.comment_id, ccm.mentioned_user_id,
+         u.full_name, u.email, u.role
+       FROM claim_comment_mentions ccm
+       JOIN users u ON u.id = ccm.mentioned_user_id
+       WHERE ccm.organisation_id = ? AND ccm.claim_id = ?
+       ORDER BY u.full_name ASC, u.id ASC`,
+      [organisationId, claimId],
+    ),
+  ]);
+
+  const mentionMap = groupCommentMentionsByCommentId(commentMentionRows);
+  return commentRows.map((row) => toClaimCommentDto(row, mentionMap.get(row.id) ?? []));
+}
+
+async function loadClaimAdjusterAccessSets(
+  executor: Pool | PoolConnection,
+  claim: ClaimVisibilityMetadata,
+): Promise<{ assignedSet: Set<string>; deciderSet: Set<string> }> {
+  const [[assignedRows], [deciderRows]] = await Promise.all([
+    executor.execute<AssignedUserIdRow[]>(
+      `SELECT user_id
+       FROM claim_approver_assignments
+       WHERE organisation_id = ? AND claim_id = ? AND assessment_cycle = ?`,
+      [claim.organisation_id, claim.id, Number(claim.assessment_cycle)],
+    ),
+    executor.execute<AssignedUserIdRow[]>(
+      `SELECT user_id
+       FROM claim_decider_history
+       WHERE organisation_id = ? AND claim_id = ?`,
+      [claim.organisation_id, claim.id],
+    ),
+  ]);
+  return {
+    assignedSet: new Set(assignedRows.map((r) => r.user_id)),
+    deciderSet: new Set(deciderRows.map((r) => r.user_id)),
+  };
+}
+
+function canUserViewClaimMetadata(
+  claim: ClaimVisibilityMetadata,
+  user: Pick<ActiveOrgUserForMention, 'id' | 'role'>,
+  sets: { assignedSet: Set<string>; deciderSet: Set<string> },
+): boolean {
+  if (user.role !== 'ADJUSTER') {
+    return true;
+  }
+  if (sets.deciderSet.has(user.id)) {
+    return true;
+  }
+  if (
+    claim.status === 'IN_ASSESSMENT' &&
+    claim.acknowledged_by_user_id !== null &&
+    claim.acknowledged_by_user_id !== user.id &&
+    (claim.approver_group_type === 'ALL_ADJUSTERS' || sets.assignedSet.has(user.id))
+  ) {
+    return true;
+  }
+  return false;
 }
 
 async function lockClaimForWorkflow(
@@ -3000,6 +3124,295 @@ export function createClaimsRouter(): Router {
       res.status(202).json({ claim: updatedDetail });
     },
   );
+
+  // ===========================================================================
+  // DEF-5 — Claim Comments with @mentions & Scoped Mentionable User Directory
+  // ===========================================================================
+
+  // GET /api/v1/claims/:id/mentionable-users?q= — Claim-scoped active org users for @ autocomplete
+  // Keeps /api/v1/users strictly ADMIN-only while preventing cross-org/DOB leakage.
+  router.get('/:id/mentionable-users', async (req: Request, res: Response) => {
+    const auth = req.auth!;
+    const claimId = String(req.params.id ?? '');
+    const query = mentionableUsersQuerySchema.parse(req.query);
+    const pool = getDbPool();
+    const vis = buildClaimVisibilityWhere(auth, 'c');
+
+    const [claimRows] = await pool.execute<ClaimVisibilityMetadataRow[]>(
+      `SELECT c.id, c.organisation_id, c.claim_reference, c.status,
+              c.acknowledged_by_user_id, c.approver_group_type, c.assessment_cycle
+       FROM claims c
+       WHERE c.id = ? AND ${vis.sql}
+       LIMIT 1`,
+      [claimId, ...vis.params],
+    );
+
+    const claim = claimRows[0];
+    if (!claim) {
+      throw notFound('CLAIM_NOT_FOUND', 'Claim not found');
+    }
+
+    const userConds: string[] = ['organisation_id = ?', 'is_active = 1'];
+    const userParams: string[] = [auth.organisationId];
+
+    if (query.q !== undefined) {
+      const escaped = query.q.replace(/[\\%_]/g, '\\$&');
+      const pattern = `%${escaped}%`;
+      userConds.push('(full_name LIKE ? ESCAPE "\\\\" OR email LIKE ? ESCAPE "\\\\")');
+      userParams.push(pattern, pattern);
+    }
+
+    const [[userRows], accessSets] = await Promise.all([
+      pool.execute<ActiveOrgUserRow[]>(
+        `SELECT id, full_name, email, role
+         FROM users
+         WHERE ${userConds.join(' AND ')}
+         ORDER BY full_name ASC, id ASC
+         LIMIT 50`,
+        userParams,
+      ),
+      loadClaimAdjusterAccessSets(pool, claim),
+    ]);
+
+    const mapped: MentionableUserDto[] = userRows.map((u) => ({
+      id: u.id,
+      fullName: u.full_name,
+      email: u.email,
+      role: u.role,
+      canViewClaim: canUserViewClaimMetadata(claim, { id: u.id, role: u.role }, accessSets),
+    }));
+
+    // For ADJUSTER callers, return only teammates who can view this claim; for HANDLER/ADMIN,
+    // return active org users with canViewClaim so UI can clearly indicate non-accessible Adjusters.
+    const filtered =
+      auth.role === 'ADJUSTER' ? mapped.filter((u) => u.canViewClaim) : mapped;
+
+    res.status(200).json({ data: filtered.slice(0, 20) });
+  });
+
+  // GET /api/v1/claims/:id/comments — List all claim comments + resolved mentions (tenant & Adjuster visibility 404)
+  router.get('/:id/comments', async (req: Request, res: Response) => {
+    const auth = req.auth!;
+    const claimId = String(req.params.id ?? '');
+    const pool = getDbPool();
+    const vis = buildClaimVisibilityWhere(auth, 'c');
+
+    const [claimRows] = await pool.execute<IdRow[]>(
+      `SELECT c.id
+       FROM claims c
+       WHERE c.id = ? AND ${vis.sql}
+       LIMIT 1`,
+      [claimId, ...vis.params],
+    );
+
+    if (!claimRows[0]) {
+      throw notFound('CLAIM_NOT_FOUND', 'Claim not found');
+    }
+
+    const comments = await loadClaimCommentsWithMentions(pool, auth.organisationId, claimId);
+    res.status(200).json({ data: comments });
+  });
+
+  // POST /api/v1/claims/:id/comments — Append a NOTE comment with deterministic @mentions,
+  // Adjuster visibility guard (no claim-data email leakage), DOB-free audit log, Mailpit email & Socket.IO push
+  router.post('/:id/comments', async (req: Request, res: Response) => {
+    const auth = req.auth!;
+    const claimId = String(req.params.id ?? '');
+    const input = createClaimCommentSchema.parse(req.body);
+    const pool = getDbPool();
+    const conn = await pool.getConnection();
+
+    let createdComment: ClaimCommentDto | null = null;
+    let excludedMentions: ExcludedMentionDto[] = [];
+    let notifiableMentionUserIds: string[] = [];
+    let realtimeSummary: ClaimSummaryDto | null = null;
+    let commentId = '';
+
+    try {
+      await conn.beginTransaction();
+
+      const vis = buildClaimVisibilityWhere(auth, 'c');
+      const [claimRows] = await conn.execute<ClaimQueryRow[]>(
+        `SELECT ${CLAIM_SELECT_COLUMNS}
+         ${CLAIM_BASE_JOINS}
+         WHERE c.id = ? AND ${vis.sql}
+         LIMIT 1`,
+        [claimId, ...vis.params],
+      );
+
+      const claim = claimRows[0];
+      if (!claim) {
+        throw notFound('CLAIM_NOT_FOUND', 'Claim not found');
+      }
+
+      // Load active org users to validate explicit mentionedUserIds and parse @email / @Full Name tokens
+      const [orgUserRows] = await conn.execute<ActiveOrgUserRow[]>(
+        `SELECT id, full_name, email, role
+         FROM users
+         WHERE organisation_id = ? AND is_active = 1
+         ORDER BY full_name ASC, id ASC`,
+        [auth.organisationId],
+      );
+
+      const activeOrgUsers: ActiveOrgUserForMention[] = orgUserRows.map((u) => ({
+        id: u.id,
+        fullName: u.full_name,
+        email: u.email,
+        role: u.role,
+      }));
+      const activeUserMap = new Map(activeOrgUsers.map((u) => [u.id, u]));
+
+      // Uniform 400 if any explicitly supplied mentionedUserId is inactive, missing, or cross-org
+      for (const uid of input.mentionedUserIds) {
+        if (!activeUserMap.has(uid)) {
+          throw badRequest(
+            'INVALID_MENTIONED_USER',
+            'One or more mentioned users are not active members of this organisation',
+          );
+        }
+      }
+
+      const textMentionedIds = extractMentionedUsersFromText(input.body, activeOrgUsers);
+      const allCandidateMentionIds = Array.from(
+        new Set([...input.mentionedUserIds, ...textMentionedIds]),
+      );
+
+      const accessSets =
+        allCandidateMentionIds.length > 0
+          ? await loadClaimAdjusterAccessSets(conn, {
+              id: claim.id,
+              organisation_id: claim.organisation_id,
+              claim_reference: claim.claim_reference,
+              status: claim.status,
+              acknowledged_by_user_id: claim.acknowledged_by_user_id,
+              approver_group_type: claim.approver_group_type,
+              assessment_cycle: Number(claim.assessment_cycle),
+            })
+          : { assignedSet: new Set<string>(), deciderSet: new Set<string>() };
+
+      const visibleMentionUsers: ActiveOrgUserForMention[] = [];
+      excludedMentions = [];
+
+      for (const uid of allCandidateMentionIds) {
+        const target = activeUserMap.get(uid);
+        if (!target) continue;
+        const canView = canUserViewClaimMetadata(
+          {
+            id: claim.id,
+            organisation_id: claim.organisation_id,
+            claim_reference: claim.claim_reference,
+            status: claim.status,
+            acknowledged_by_user_id: claim.acknowledged_by_user_id,
+            approver_group_type: claim.approver_group_type,
+            assessment_cycle: Number(claim.assessment_cycle),
+          },
+          target,
+          accessSets,
+        );
+        if (!canView) {
+          excludedMentions.push({
+            userId: target.id,
+            fullName: target.fullName,
+            email: target.email,
+            role: target.role,
+            reason: 'NO_CLAIM_VISIBILITY',
+          });
+        } else {
+          visibleMentionUsers.push(target);
+        }
+      }
+
+      commentId = generateUuidV7();
+      const now = new Date();
+
+      await conn.execute(
+        `INSERT INTO claim_comments (
+           id, organisation_id, claim_id, author_user_id, comment_type, body, created_at
+         ) VALUES (?, ?, ?, ?, 'NOTE', ?, ?)`,
+        [commentId, auth.organisationId, claim.id, auth.userId, input.body, now],
+      );
+
+      for (const mentioned of visibleMentionUsers) {
+        await conn.execute(
+          `INSERT INTO claim_comment_mentions (
+             comment_id, organisation_id, claim_id, mentioned_user_id, created_at
+           ) VALUES (?, ?, ?, ?, ?)`,
+          [commentId, auth.organisationId, claim.id, mentioned.id, now],
+        );
+      }
+
+      const storedMentionIds = visibleMentionUsers.map((u) => u.id);
+      notifiableMentionUserIds = storedMentionIds.filter((uid) => uid !== auth.userId);
+
+      // Strictly DOB-free audit log entry; appending a NOTE does not bump claims.version (avoids false 409s)
+      await writeAuditLog(conn, {
+        organisationId: auth.organisationId,
+        entityType: 'CLAIM',
+        entityId: claim.id,
+        action: 'CLAIM_COMMENT_ADDED',
+        actorType: 'USER',
+        actorUserId: auth.userId,
+        changes: {
+          before: null,
+          after: {
+            commentId,
+            commentType: 'NOTE',
+            bodyPreview: input.body.length > 200 ? `${input.body.slice(0, 200)}…` : input.body,
+            mentionedUserIds: storedMentionIds,
+          },
+        },
+      });
+
+      createdComment = {
+        id: commentId,
+        commentType: 'NOTE',
+        authorUserId: auth.userId,
+        authorName: auth.fullName,
+        authorRole: auth.role,
+        body: input.body,
+        mentions: visibleMentionUsers.map((u) => ({
+          userId: u.id,
+          fullName: u.fullName,
+          email: u.email,
+          role: u.role,
+        })),
+        createdAt: now.toISOString(),
+      };
+
+      realtimeSummary = toClaimSummaryDto(claim, auth.role);
+      await conn.commit();
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+
+    if (notifiableMentionUserIds.length > 0) {
+      await enqueueEmailSafely({
+        type: 'CLAIM_COMMENT_MENTION',
+        organisationId: auth.organisationId,
+        claimId,
+        commentId,
+        authorUserId: auth.userId,
+        authorUserName: auth.fullName,
+        authorRole: auth.role,
+        commentBody: input.body,
+        mentionedUserIds: notifiableMentionUserIds,
+      });
+    }
+
+    if (realtimeSummary) {
+      await emitClaimEvent('claim:updated', toRealtimeClaimPayload(realtimeSummary, 'COMMENT_ADDED'), {
+        assessmentCycle: realtimeSummary.assessmentCycle,
+      });
+    }
+
+    res.status(201).json({
+      comment: createdComment,
+      excludedMentions,
+    });
+  });
 
   return router;
 }

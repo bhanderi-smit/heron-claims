@@ -1015,3 +1015,44 @@ export const listExtractionFailuresQuerySchema = z.object({
 export const retryExtractionSchema = z.object({
   expectedVersion: expectedVersionField.optional(),
 });
+
+// -----------------------------------------------------------------------------
+// Deferred Backlog Batch 2 Schemas (DEF-1 Rule Preview & DEF-5 Claim Comments)
+// -----------------------------------------------------------------------------
+
+export const previewApprovalRuleSchema = z.object({
+  combinator: ruleCombinatorSchema.default('AND'),
+  conditions: z
+    .array(ruleConditionSchema)
+    .min(1, 'At least one condition is required')
+    .max(20, 'At most 20 conditions are allowed'),
+  outcomeType: ruleOutcomeTypeSchema.optional().default('REQUIRE_APPROVAL'),
+  isActive: z.boolean().optional().default(true),
+  priorityOrder: z.number().int().min(1).max(100000).optional(),
+  editingRuleId: uuidV7Schema.optional(),
+  statusScope: z.enum(['OPEN', 'ALL']).optional().default('OPEN'),
+  sampleLimit: z.coerce.number().int().min(1).max(25).optional().default(10),
+});
+
+export const createClaimCommentSchema = z.object({
+  body: z
+    .string()
+    .trim()
+    .min(1, 'Comment body is required')
+    .max(4000, 'Comment must be at most 4000 characters'),
+  mentionedUserIds: z
+    .array(uuidV7Schema)
+    .max(20, 'At most 20 users can be mentioned in one comment')
+    .optional()
+    .default([])
+    .transform((arr) => Array.from(new Set(arr))),
+});
+
+export const mentionableUsersQuerySchema = z.object({
+  q: z
+    .string()
+    .trim()
+    .max(150)
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : undefined)),
+});

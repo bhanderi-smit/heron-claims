@@ -47,6 +47,17 @@ export type EmailNotificationJobData =
       type: 'ACKNOWLEDGEMENT_OVERDUE';
       organisationId: string;
       claimId: string;
+    }
+  | {
+      type: 'CLAIM_COMMENT_MENTION';
+      organisationId: string;
+      claimId: string;
+      commentId: string;
+      authorUserId: string;
+      authorUserName: string;
+      authorRole: string;
+      commentBody: string;
+      mentionedUserIds: string[];
     };
 
 export interface OverdueScanJobData {

@@ -67,6 +67,52 @@ export interface ApprovalRuleDto {
   updatedAt: string;
 }
 
+export type ApprovalRulePreviewScope = 'OPEN' | 'ALL';
+
+export interface ApprovalRulePreviewClaimDto {
+  id: string;
+  claimReference: string;
+  status: ClaimStatus;
+  receivedAt: string;
+  incidentDate: string | null;
+  daysFromIncidentToReceipt: number | null;
+  typeOfLoss: TypeOfLoss | null;
+  amountClaimed: string | null;
+  coverType: CoverType | null;
+  policyNumber: string | null;
+  policyholderName: string | null;
+  wouldWin: boolean;
+  shadowedByRuleId: string | null;
+  shadowedByRuleName: string | null;
+  shadowedByRulePriorityOrder: number | null;
+}
+
+export interface ApprovalRulePreviewShadowRuleDto {
+  ruleId: string;
+  ruleName: string;
+  priorityOrder: number;
+  count: number;
+}
+
+export interface ApprovalRulePreviewDto {
+  statusScope: ApprovalRulePreviewScope;
+  totalInScope: number;
+  scannedCount: number;
+  scanLimit: number;
+  isTruncated: boolean;
+  matchedCount: number;
+  effectiveWinCount: number;
+  shadowedCount: number;
+  estimatedMatchedTotal: number | null;
+  estimatedEffectiveWinTotal: number | null;
+  draftPriorityOrder: number;
+  draftIsActive: boolean;
+  draftOutcomeType: RuleOutcomeType;
+  higherPriorityActiveRulesCount: number;
+  shadowedByRules: ApprovalRulePreviewShadowRuleDto[];
+  sampleClaims: ApprovalRulePreviewClaimDto[];
+}
+
 export interface ClaimApprovalDto {
   id: string;
   assessmentCycle: number;
@@ -93,6 +139,29 @@ export interface ClaimAssignedApproverDto {
   createdAt: string;
 }
 
+export interface ClaimCommentMentionDto {
+  userId: string;
+  fullName: string;
+  email: string;
+  role: UserRole;
+}
+
+export interface ExcludedMentionDto {
+  userId: string;
+  fullName: string;
+  email: string;
+  role: UserRole;
+  reason: 'NO_CLAIM_VISIBILITY';
+}
+
+export interface MentionableUserDto {
+  id: string;
+  fullName: string;
+  email: string;
+  role: UserRole;
+  canViewClaim: boolean;
+}
+
 export interface ClaimCommentDto {
   id: string;
   commentType: CommentType;
@@ -100,6 +169,7 @@ export interface ClaimCommentDto {
   authorName: string;
   authorRole: UserRole;
   body: string;
+  mentions?: ClaimCommentMentionDto[];
   createdAt: string;
 }
 
