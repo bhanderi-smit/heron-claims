@@ -125,10 +125,9 @@ In addition to all 16 mandatory requirements and 7 technical requirements, **all
 
 ### What Was Intentionally Left Out
 None of the 16 mandatory requirements, 7 technical requirements, or 5 optional enhancements from the brief were omitted. To stay focused on correctness, multi-tenant security, concurrency, and 200k-scale performance, the following out-of-scope production extras were intentionally left out:
-- **OCR for scanned / image-only PDFs** (explicitly out of scope in the brief).
-- **Regional public-holiday calendars** (acknowledgement deadlines strictly follow Monday–Friday business days in the organisation's timezone as specified).
 - **Enterprise identity extras** (SSO/SAML, MFA, and self-service password-reset email flows).
-- **Multi-currency FX conversion** (each organisation operates in its configured single currency).
+- **Regional public-holiday calendars** (acknowledgement deadlines strictly follow Monday–Friday business days in the organisation's timezone as specified).
+- **Self-service sign-up & onboarding** (organisations are pre-provisioned and users are created by an organisation `ADMIN` via `/admin/users`).
 
 ### Local S3 Choice (SeaweedFS) & AWS Production Readiness
 - **SeaweedFS S3 Gateway (`chrislusf/seaweedfs:4.58`)**: Chosen for local Docker Compose S3 compatibility because official `minio/minio` images were removed from Docker Hub and `localstack/localstack` now requires an auth token (`LOCALSTACK_AUTH_TOKEN`), which would break zero-credential clean-Ubuntu evaluation. One-shot `s3-init` creates the `heron-claims` bucket idempotently via `@aws-sdk/client-s3`.
