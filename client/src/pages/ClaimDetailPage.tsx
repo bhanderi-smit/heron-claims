@@ -288,6 +288,12 @@ export function ClaimDetailPage() {
     },
   });
 
+  const handleReloadConflict = () => {
+    if (!conflictClaim) return;
+    queryClient.setQueryData(['claim', id], { claim: conflictClaim });
+    hydrateFormFromClaim(conflictClaim);
+  };
+
   const handleDownloadPdf = () => {
     if (!pdfBlobUrl || !claim) return;
     const link = document.createElement('a');
@@ -426,20 +432,43 @@ export function ClaimDetailPage() {
         </div>
       )}
 
-      {extractionPendingApply && !conflictClaim && (
+      {/* Sticky Live-Update & 409 Optimistic Concurrency Banner (stays visible while scrolled) */}
+      {conflictClaim ? (
         <div
-          role="status"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-3 text-sm text-indigo-900"
+          role="alert"
+          className="sticky top-[4.5rem] z-30 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 shadow-md ring-1 ring-amber-400/40"
         >
-          <span>A newer version of this claim (v{claim.version}) is available.</span>
+          <div>
+            <strong>Version conflict detected:</strong> Another user updated this claim to v{conflictClaim.version}.
+            Reload the latest changes before saving.
+          </div>
           <button
             type="button"
-            onClick={() => hydrateFormFromClaim(claim)}
-            className="cursor-pointer rounded-md bg-indigo-900 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-800"
+            onClick={handleReloadConflict}
+            className="cursor-pointer rounded-md bg-amber-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-800"
           >
-            Load Latest Values
+            Reload Latest Changes
           </button>
         </div>
+      ) : (
+        extractionPendingApply && (
+          <div
+            role="status"
+            className="sticky top-[4.5rem] z-30 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-3 text-sm text-indigo-900 shadow-md ring-1 ring-indigo-300/50"
+          >
+            <span>
+              <strong>Newer version available (v{claim.version}):</strong> Another user updated this claim while you
+              have unsaved edits.
+            </span>
+            <button
+              type="button"
+              onClick={() => hydrateFormFromClaim(claim)}
+              className="cursor-pointer rounded-md bg-indigo-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-800"
+            >
+              Load Latest Values
+            </button>
+          </div>
+        )
       )}
 
       {hasNoEmbeddedText && (
@@ -471,29 +500,6 @@ export function ClaimDetailPage() {
               {retryExtractionMutation.isPending ? 'Retrying…' : 'Retry Extraction'}
             </button>
           )}
-        </div>
-      )}
-
-      {/* 409 Optimistic Concurrency Banner */}
-      {conflictClaim && (
-        <div
-          role="alert"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900"
-        >
-          <div>
-            <strong>Version conflict detected:</strong> Another user updated this claim to v{conflictClaim.version}.
-            Reload the latest changes before saving.
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              queryClient.setQueryData(['claim', id], { claim: conflictClaim });
-              hydrateFormFromClaim(conflictClaim);
-            }}
-            className="cursor-pointer rounded-md bg-amber-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-800"
-          >
-            Reload Latest Changes
-          </button>
         </div>
       )}
 
@@ -1066,22 +1072,62 @@ export function ClaimDetailPage() {
               </div>
 
               {canEdit && (
-                <div className="flex items-center justify-end gap-2 border-t border-slate-100 pt-4">
-                  <button
-                    type="button"
-                    onClick={() => hydrateFormFromClaim(claim)}
-                    disabled={(!isDirty && !policyDirty) || patchMutation.isPending}
-                    className="cursor-pointer rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                  >
-                    Reset
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={(!isDirty && !policyDirty) || patchMutation.isPending}
-                    className="cursor-pointer rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {patchMutation.isPending ? 'Saving…' : 'Save Claim Review'}
-                  </button>
+                <div className="space-y-3 border-t border-slate-100 pt-4">
+                  {conflictClaim ? (
+                    <div
+                      role="alert"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+                    >
+                      <span>
+                        <strong>Version conflict:</strong> Another user saved v{conflictClaim.version}. Reload the
+                        latest changes before saving.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleReloadConflict}
+                        className="cursor-pointer rounded-md bg-amber-900 px-2.5 py-1 font-semibold text-white hover:bg-amber-800"
+                      >
+                        Reload Latest Changes
+                      </button>
+                    </div>
+                  ) : (
+                    extractionPendingApply && (
+                      <div
+                        role="status"
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs text-indigo-900"
+                      >
+                        <span>
+                          <strong>Newer version (v{claim.version}) saved:</strong> Load the latest values to avoid a
+                          save conflict.
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => hydrateFormFromClaim(claim)}
+                          className="cursor-pointer rounded-md bg-indigo-900 px-2.5 py-1 font-semibold text-white hover:bg-indigo-800"
+                        >
+                          Load Latest Values
+                        </button>
+                      </div>
+                    )
+                  )}
+
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => hydrateFormFromClaim(claim)}
+                      disabled={(!isDirty && !policyDirty) || patchMutation.isPending}
+                      className="cursor-pointer rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      Reset
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={(!isDirty && !policyDirty) || patchMutation.isPending}
+                      className="cursor-pointer rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {patchMutation.isPending ? 'Saving…' : 'Save Claim Review'}
+                    </button>
+                  </div>
                 </div>
               )}
             </form>
