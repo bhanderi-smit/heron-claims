@@ -23,18 +23,26 @@ describe('Structured Logging & X-Request-Id Propagation Integration (Nginx + Mul
     expect(autoId).toBeTruthy();
     expect(autoId!).toMatch(/^[A-Za-z0-9._-]{8,128}$/);
 
-    // 2. Explicit valid X-Request-Id -> preserved identically across both api-1 and api-2
+    // 2. Explicit valid X-Request-Id -> preserved identically across both api-1 and api-2.
+    // Send concurrent bursts so Nginx least_conn routes across both instances even while
+    // sibling integration test files hold active connections on one upstream.
     const seenInstances = new Set<string>();
-    for (let i = 0; i < 10; i += 1) {
-      const traceId = `heron-trace-req-${i}-abcdef01`;
-      const res = await fetch(`${NGINX_BASE_URL}/health/live`, {
-        headers: { 'X-Request-Id': traceId },
-      });
-      expect(res.status).toBe(200);
-      expect(res.headers.get('x-request-id')).toBe(traceId);
-      const instanceId = res.headers.get('x-instance-id');
-      if (instanceId) {
-        seenInstances.add(instanceId);
+    for (let round = 0; round < 5 && seenInstances.size < 2; round += 1) {
+      const results = await Promise.all(
+        Array.from({ length: 8 }, async (_v, i) => {
+          const traceId = `heron-trace-req-${round}-${i}-abcdef01`;
+          const res = await fetch(`${NGINX_BASE_URL}/health/live`, {
+            headers: { 'X-Request-Id': traceId },
+          });
+          expect(res.status).toBe(200);
+          expect(res.headers.get('x-request-id')).toBe(traceId);
+          return res.headers.get('x-instance-id');
+        }),
+      );
+      for (const instanceId of results) {
+        if (instanceId) {
+          seenInstances.add(instanceId);
+        }
       }
     }
     expect(seenInstances.has('api-1')).toBe(true);

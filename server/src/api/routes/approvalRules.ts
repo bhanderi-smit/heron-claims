@@ -557,6 +557,13 @@ export function createApprovalRulesRouter(): Router {
     try {
       await conn.beginTransaction();
 
+      // Serialize rule ordering per organisation via a PK record lock on the parent org row,
+      // avoiding InnoDB gap locks on approval_rules(organisation_id, priority_order).
+      await conn.execute(
+        `SELECT id FROM organisations WHERE id = ? LIMIT 1 FOR UPDATE`,
+        [auth.organisationId],
+      );
+
       let userMap = new Map<string, NamedApproverSummary>();
       if (input.outcomeType === 'REQUIRE_APPROVAL' && input.approverGroupType === 'NAMED_USERS') {
         userMap = await validateNamedApproverUsers(
@@ -571,8 +578,7 @@ export function createApprovalRulesRouter(): Router {
         const [maxRows] = await conn.execute<MaxOrderRow[]>(
           `SELECT MAX(priority_order) AS max_order
            FROM approval_rules
-           WHERE organisation_id = ?
-           FOR UPDATE`,
+           WHERE organisation_id = ?`,
           [auth.organisationId],
         );
         priorityOrder = Number(maxRows[0]?.max_order ?? 0) + 1;
@@ -659,12 +665,16 @@ export function createApprovalRulesRouter(): Router {
     try {
       await conn.beginTransaction();
 
+      await conn.execute(
+        `SELECT id FROM organisations WHERE id = ? LIMIT 1 FOR UPDATE`,
+        [auth.organisationId],
+      );
+
       const [existingRows] = await conn.execute<RuleOrderRow[]>(
         `SELECT id, priority_order
          FROM approval_rules
          WHERE organisation_id = ?
-         ORDER BY priority_order ASC, id ASC
-         FOR UPDATE`,
+         ORDER BY priority_order ASC, id ASC`,
         [auth.organisationId],
       );
 
@@ -896,6 +906,11 @@ export function createApprovalRulesRouter(): Router {
     try {
       await conn.beginTransaction();
 
+      await conn.execute(
+        `SELECT id FROM organisations WHERE id = ? LIMIT 1 FOR UPDATE`,
+        [auth.organisationId],
+      );
+
       const [existingRows] = await conn.execute<ApprovalRuleQueryRow[]>(
         `SELECT ${RULE_SELECT_COLUMNS}
          FROM approval_rules
@@ -923,8 +938,7 @@ export function createApprovalRulesRouter(): Router {
         `SELECT id, priority_order
          FROM approval_rules
          WHERE organisation_id = ?
-         ORDER BY priority_order ASC, id ASC
-         FOR UPDATE`,
+         ORDER BY priority_order ASC, id ASC`,
         [auth.organisationId],
       );
 

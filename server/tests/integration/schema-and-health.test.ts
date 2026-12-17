@@ -168,19 +168,26 @@ describe('M1.1 + M1.2 Infrastructure, Schema & Health Integration', () => {
 
   it('verifies Nginx routes /health/ready across both api-1 and api-2 and serves SPA shell + deep links', async () => {
     const seenInstances = new Set<string>();
-    for (let i = 0; i < 10; i++) {
-      const res = await fetch(`${NGINX_BASE_URL}/health/ready`);
-      expect(res.status).toBe(200);
-      const headerId = res.headers.get('x-instance-id');
-      const body = (await res.json()) as {
-        status: string;
-        instanceId: string;
-        checks: { mysql: string; redis: string; s3: string };
-      };
-      expect(body.status).toBe('ready');
-      expect(body.checks).toEqual({ mysql: 'ok', redis: 'ok', s3: 'ok' });
-      expect(headerId).toBe(body.instanceId);
-      seenInstances.add(body.instanceId);
+    for (let wave = 0; wave < 5 && seenInstances.size < 2; wave++) {
+      const results = await Promise.all(
+        Array.from({ length: 8 }, async () => {
+          const res = await fetch(`${NGINX_BASE_URL}/health/ready`);
+          expect(res.status).toBe(200);
+          const headerId = res.headers.get('x-instance-id');
+          const body = (await res.json()) as {
+            status: string;
+            instanceId: string;
+            checks: { mysql: string; redis: string; s3: string };
+          };
+          expect(body.status).toBe('ready');
+          expect(body.checks).toEqual({ mysql: 'ok', redis: 'ok', s3: 'ok' });
+          expect(headerId).toBe(body.instanceId);
+          return body.instanceId;
+        }),
+      );
+      for (const instanceId of results) {
+        seenInstances.add(instanceId);
+      }
     }
 
     expect(seenInstances.has('api-1')).toBe(true);
