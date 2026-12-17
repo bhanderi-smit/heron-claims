@@ -72,8 +72,9 @@ export function ClaimDetailPage() {
 
   const [selectedPolicyId, setSelectedPolicyId] = useState<string | null>(null);
   const [selectedPolicyPreview, setSelectedPolicyPreview] = useState<PolicyDto | null>(null);
+  const [syncedPolicyId, setSyncedPolicyId] = useState<string | null>(null);
   const [policySearch, setPolicySearch] = useState('');
-  const [policyDirty, setPolicyDirty] = useState(false);
+  const policyDirty = selectedPolicyId !== syncedPolicyId;
 
   const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null);
   const [pdfError, setPdfError] = useState<string | null>(null);
@@ -139,7 +140,7 @@ export function ClaimDetailPage() {
     });
     setSelectedPolicyId(c.policyId);
     setSelectedPolicyPreview(c.policy);
-    setPolicyDirty(false);
+    setSyncedPolicyId(c.policyId);
     setLastSyncedVersion(c.version);
     setExtractionPendingApply(false);
     setConflictClaim(null);
@@ -321,7 +322,9 @@ export function ClaimDetailPage() {
   }
 
   const hasNoEmbeddedText = claim.extractedFields?.warnings.includes('NO_EMBEDDED_TEXT') ?? false;
-  const activePolicyCard = selectedPolicyPreview ?? claim.policy;
+  const activePolicyCard = selectedPolicyId
+    ? (selectedPolicyPreview ?? (claim.policy?.id === selectedPolicyId ? claim.policy : null))
+    : null;
   const policyOptions = policySearchQuery.data?.data ?? [];
   const slaStatus = formatSlaStatus(
     claim.status,
@@ -757,7 +760,6 @@ export function ClaimDetailPage() {
                   onClick={() => {
                     setSelectedPolicyId(null);
                     setSelectedPolicyPreview(null);
-                    setPolicyDirty(true);
                   }}
                   className="cursor-pointer rounded-md border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
                 >
@@ -805,6 +807,11 @@ export function ClaimDetailPage() {
                   </dd>
                 </div>
               </dl>
+            ) : policyDirty ? (
+              <div className="mt-3 rounded-lg border border-dashed border-amber-300 bg-amber-50 px-3.5 py-3 text-xs text-amber-900">
+                Policy unlink pending save. Click <strong>Save Claim Review</strong> to unlink, or{' '}
+                <strong>Reset</strong> to restore the saved policy.
+              </div>
             ) : (
               <div className="mt-3 rounded-lg border border-dashed border-slate-300 bg-slate-50 px-3.5 py-3 text-xs text-slate-600">
                 No policy linked yet. A linked policy is required before acknowledging this claim.
@@ -825,7 +832,6 @@ export function ClaimDetailPage() {
                   onClick={() => {
                     setSelectedPolicyId(suggestedPolicy.id);
                     setSelectedPolicyPreview(suggestedPolicy);
-                    setPolicyDirty(true);
                   }}
                   className="cursor-pointer rounded-md bg-sky-900 px-2.5 py-1 font-semibold text-white hover:bg-sky-800"
                 >
@@ -854,9 +860,10 @@ export function ClaimDetailPage() {
                     onChange={(e) => {
                       const nextId = e.target.value || null;
                       setSelectedPolicyId(nextId);
-                      const found = policyOptions.find((p) => p.id === nextId) ?? null;
+                      const found =
+                        policyOptions.find((p) => p.id === nextId) ??
+                        (claim.policy?.id === nextId ? claim.policy : null);
                       setSelectedPolicyPreview(found);
-                      setPolicyDirty(true);
                     }}
                     className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm"
                   >
