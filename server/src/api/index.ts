@@ -1,6 +1,7 @@
 import http from 'node:http';
 import { getEnv } from '../config/env.js';
 import { closeDbPool, getDbPool } from '../infra/db.js';
+import { initLogger } from '../infra/logger.js';
 import { closeQueues } from '../infra/queues.js';
 import { closeRedisClient, getRedisClient } from '../infra/redis.js';
 import { closeS3Client, getS3Client } from '../infra/s3.js';
@@ -8,6 +9,7 @@ import { attachSocketServer, closeSocketServer } from '../realtime/socketServer.
 import { createApp } from './app.js';
 
 const env = getEnv();
+const logger = initLogger('api');
 
 // Eagerly initialize shared infra clients
 getDbPool();
@@ -19,7 +21,10 @@ const server = http.createServer(app);
 attachSocketServer(server);
 
 server.listen(env.PORT, '0.0.0.0', () => {
-  console.log(`[${env.INSTANCE_ID}] API + Socket.IO server listening on port ${env.PORT}`);
+  logger.info(
+    { event: 'server.listening', port: env.PORT },
+    'API + Socket.IO server listening',
+  );
 });
 
 let shuttingDown = false;
@@ -27,7 +32,7 @@ let shuttingDown = false;
 async function shutdown(signal: string): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
-  console.log(`[${env.INSTANCE_ID}] Received ${signal}; shutting down gracefully...`);
+  logger.info({ event: 'server.shutdown', signal }, 'Received signal; shutting down gracefully');
 
   await closeSocketServer();
 

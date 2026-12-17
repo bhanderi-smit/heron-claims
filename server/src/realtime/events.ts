@@ -11,6 +11,7 @@ import type {
   ExtractionStatus,
 } from '../domain/enums.js';
 import { getDbPool } from '../infra/db.js';
+import { getLogger } from '../infra/logger.js';
 
 export type ClaimEventKind =
   | 'CREATED'
@@ -104,7 +105,10 @@ function getEmitter(): SocketIOServer | Emitter {
       retryStrategy: (times: number) => Math.min(times * 200, 2000),
     });
     redisEmitterClient.on('error', (err) => {
-      console.error(`[${env.INSTANCE_ID}] realtime Redis emitter error:`, err.message);
+      getLogger().error(
+        { err, event: 'realtime.redis_emitter_error' },
+        'Realtime Redis emitter error',
+      );
     });
     redisEmitter = new Emitter(redisEmitterClient);
   }
@@ -223,7 +227,10 @@ export async function emitClaimEvent(
     const emitter = getEmitter();
     emitter.to(targetRooms).emit(eventName, payload);
   } catch (err) {
-    console.error(`[realtime] Failed to emit ${eventName} for claim ${payload.claimId}:`, err);
+    getLogger().error(
+      { err, event: 'realtime.emit_failed', eventName, claimId: payload.claimId },
+      'Failed to emit realtime claim event',
+    );
   }
 }
 
@@ -233,7 +240,10 @@ export function emitClaimPresenceUpdated(claimId: string, viewers: ClaimActiveVi
     const payload: ClaimPresenceEventPayload = { claimId, viewers };
     emitter.to(claimRoom(claimId)).emit('claim:presence_updated', payload);
   } catch (err) {
-    console.error(`[realtime] Failed to emit claim:presence_updated for ${claimId}:`, err);
+    getLogger().error(
+      { err, event: 'realtime.emit_failed', eventName: 'claim:presence_updated', claimId },
+      'Failed to emit realtime claim presence update',
+    );
   }
 }
 
@@ -245,6 +255,9 @@ export function emitExportReady(payload: ExportReadyEventPayload): void {
     const emitter = getEmitter();
     emitter.to(userRoom(payload.requestedByUserId)).emit('export:ready', payload);
   } catch (err) {
-    console.error(`[realtime] Failed to emit export:ready for ${payload.exportJobId}:`, err);
+    getLogger().error(
+      { err, event: 'realtime.emit_failed', eventName: 'export:ready', exportJobId: payload.exportJobId },
+      'Failed to emit realtime export ready event',
+    );
   }
 }

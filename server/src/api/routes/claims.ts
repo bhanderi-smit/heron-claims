@@ -54,6 +54,7 @@ import {
 } from '../../domain/schemas.js';
 import { generateUuidV7 } from '../../domain/uuid.js';
 import { getDbPool } from '../../infra/db.js';
+import { getLogger } from '../../infra/logger.js';
 import {
   enqueueCsvExportJob,
   enqueueEmailNotificationJob,
@@ -221,7 +222,16 @@ async function enqueueEmailSafely(data: EmailNotificationJobData): Promise<void>
   try {
     await enqueueEmailNotificationJob(data);
   } catch (err) {
-    console.error(`[email-notification] Failed to enqueue ${data.type} for claim ${data.claimId}:`, err);
+    getLogger().error(
+      {
+        err,
+        event: 'queue.email.enqueue_failed',
+        emailType: data.type,
+        claimId: data.claimId,
+        organisationId: data.organisationId,
+      },
+      'Failed to enqueue email notification job',
+    );
   }
 }
 

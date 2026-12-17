@@ -21,6 +21,7 @@ export interface PublicApiAuthContext {
 declare global {
   namespace Express {
     interface Request {
+      requestId?: string;
       auth?: AuthContext;
       publicAuth?: PublicApiAuthContext;
     }

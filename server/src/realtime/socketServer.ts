@@ -8,6 +8,7 @@ import { getEnv } from '../config/env.js';
 import { buildClaimVisibilityWhere } from '../domain/claimVisibility.js';
 import type { UserRole } from '../domain/enums.js';
 import { getDbPool } from '../infra/db.js';
+import { getLogger } from '../infra/logger.js';
 import {
   allAdjustersRoom,
   claimRoom,
@@ -115,10 +116,10 @@ export function attachSocketServer(httpServer: HttpServer): SocketIOServer {
   subClient = pubClient.duplicate();
 
   pubClient.on('error', (err) => {
-    console.error(`[${env.INSTANCE_ID}] Socket.IO Redis pub error:`, err.message);
+    getLogger().error({ err, event: 'socketio.redis_pub_error' }, 'Socket.IO Redis pub error');
   });
   subClient.on('error', (err) => {
-    console.error(`[${env.INSTANCE_ID}] Socket.IO Redis sub error:`, err.message);
+    getLogger().error({ err, event: 'socketio.redis_sub_error' }, 'Socket.IO Redis sub error');
   });
 
   io.adapter(createAdapter(pubClient, subClient));

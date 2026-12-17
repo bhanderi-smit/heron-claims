@@ -12,6 +12,10 @@ const booleanStringDefaultTrue = z
 
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('production'),
+  LOG_LEVEL: z
+    .enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent', ''])
+    .optional()
+    .default(''),
   INSTANCE_ID: z.string().min(1).default('api-local'),
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
   WORKER_HEALTH_PORT: z.coerce.number().int().min(1).max(65535).default(3001),

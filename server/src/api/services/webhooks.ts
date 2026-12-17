@@ -3,6 +3,7 @@ import type { RowDataPacket } from 'mysql2/promise';
 import type { WebhookEvent } from '../../domain/enums.js';
 import { generateUuidV7 } from '../../domain/uuid.js';
 import { getDbPool } from '../../infra/db.js';
+import { getLogger } from '../../infra/logger.js';
 import {
   enqueueWebhookDeliveryJob,
   type WebhookDeliveryJobData,
@@ -108,9 +109,14 @@ export async function dispatchWebhookEventSafely(
   try {
     await dispatchWebhookEvent(input);
   } catch (err) {
-    console.error(
-      `[webhook-dispatch] Failed to enqueue ${input.eventType} for org ${input.organisationId}:`,
-      err,
+    getLogger().error(
+      {
+        err,
+        event: 'webhook.dispatch_failed',
+        eventType: input.eventType,
+        organisationId: input.organisationId,
+      },
+      'Failed to enqueue webhook delivery event',
     );
   }
 }

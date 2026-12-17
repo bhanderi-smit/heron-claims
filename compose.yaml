@@ -1,5 +1,6 @@
 x-server-env: &server-env
   NODE_ENV: production
+  LOG_LEVEL: ${LOG_LEVEL:-info}
   PORT: "3000"
   MYSQL_HOST: ${MYSQL_HOST:-mysql}
   MYSQL_PORT: ${MYSQL_PORT:-3306}
@@ -248,6 +249,7 @@ services:
     environment:
       <<: *server-env
       NODE_ENV: test
+      LOG_LEVEL: silent
       INSTANCE_ID: test-runner
       NGINX_BASE_URL: http://nginx
       API_1_URL: http://api-1:3000

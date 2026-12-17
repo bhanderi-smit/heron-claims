@@ -6,14 +6,17 @@ import swaggerUi from 'swagger-ui-express';
 import { ZodError } from 'zod';
 import { getEnv } from '../config/env.js';
 import { checkReadiness } from '../infra/health.js';
+import { getLogger } from '../infra/logger.js';
 import {
   createHttpMetricsMiddleware,
   getMetricsPayload,
   isMetricsRequestAuthorized,
+  normalizeHttpRoute,
   withMetricsMount,
 } from '../infra/metrics.js';
 import { AppError } from './errors.js';
 import { appApiIpRateLimit } from './middleware/rateLimit.js';
+import { createRequestLoggerMiddleware } from './middleware/requestLogger.js';
 import { getOpenApiDocument } from './openapi.js';
 import { createApiKeysRouter } from './routes/apiKeys.js';
 import { createApprovalRulesRouter } from './routes/approvalRules.js';
@@ -49,9 +52,10 @@ export function createApp(): Express {
           callback(null, false);
         },
         methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-        allowedHeaders: ['Authorization', 'Content-Type'],
+        allowedHeaders: ['Authorization', 'Content-Type', 'X-Request-Id'],
         exposedHeaders: [
           'X-Instance-Id',
+          'X-Request-Id',
           'X-RateLimit-Limit',
           'X-RateLimit-Remaining',
           'X-RateLimit-Reset',
@@ -67,6 +71,7 @@ export function createApp(): Express {
     next();
   });
 
+  app.use(createRequestLoggerMiddleware());
   app.use(createHttpMetricsMiddleware());
 
   app.use(express.json({ limit: '1mb' }));
@@ -150,7 +155,7 @@ export function createApp(): Express {
     });
   });
 
-  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof multer.MulterError) {
       if (err.code === 'LIMIT_FILE_SIZE') {
         res.status(413).json({
@@ -218,7 +223,18 @@ export function createApp(): Express {
       return;
     }
 
-    console.error(`[${env.INSTANCE_ID}] Unhandled error:`, err);
+    const fallbackBase =
+      typeof res.locals?.metricsBaseUrl === 'string' ? res.locals.metricsBaseUrl : undefined;
+    getLogger().error(
+      {
+        err,
+        event: 'http.unhandled_error',
+        requestId: req.requestId,
+        method: req.method.toUpperCase(),
+        route: normalizeHttpRoute(req, fallbackBase),
+      },
+      'Unhandled server error',
+    );
     res.status(500).json({
       error: {
         code: 'INTERNAL_SERVER_ERROR',

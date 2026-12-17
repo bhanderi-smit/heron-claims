@@ -11,6 +11,7 @@ import {
 } from '../domain/csv.js';
 import type { UserRole } from '../domain/enums.js';
 import { getDbPool } from '../infra/db.js';
+import { createChildLogger } from '../infra/logger.js';
 import { CSV_EXPORT_QUEUE, type CsvExportJobData } from '../infra/queues.js';
 import { getBullMqConnectionOptions } from '../infra/redis.js';
 import {
@@ -270,8 +271,15 @@ export async function processCsvExportJob(
       completedAt: completedAt.toISOString(),
     });
 
-    console.log(
-      `[${instanceId}] CSV export ${exportRow.id} READY (${rowCount} rows, role=${role}, key=${s3Key})`,
+    createChildLogger({ worker: CSV_EXPORT_QUEUE }).info(
+      {
+        event: 'worker.csv_export.ready',
+        exportJobId: exportRow.id,
+        organisationId: exportRow.organisation_id,
+        rowCount,
+        role,
+      },
+      'CSV export completed',
     );
 
     return { rowCount, s3Key };
@@ -299,7 +307,15 @@ export async function processCsvExportJob(
       completedAt: completedAt.toISOString(),
     });
 
-    console.error(`[${instanceId}] CSV export ${exportRow.id} FAILED:`, message);
+    createChildLogger({ worker: CSV_EXPORT_QUEUE }).error(
+      {
+        err,
+        event: 'worker.csv_export.failed',
+        exportJobId: exportRow.id,
+        organisationId: exportRow.organisation_id,
+      },
+      'CSV export failed',
+    );
     throw err;
   }
 }
@@ -316,15 +332,17 @@ export function createCsvExportWorker(instanceId: string): Worker<CsvExportJobDa
     },
   );
 
+  const log = createChildLogger({ worker: CSV_EXPORT_QUEUE });
+
   worker.on('failed', (job, err) => {
-    console.error(
-      `[${instanceId}] csv-export job ${job?.id ?? 'unknown'} failed:`,
-      err.message,
+    log.error(
+      { err, event: 'worker.job_failed', jobId: job?.id ?? 'unknown' },
+      'CSV export job failed',
     );
   });
 
   worker.on('error', (err) => {
-    console.error(`[${instanceId}] csv-export worker error:`, err.message);
+    log.error({ err, event: 'worker.error' }, 'CSV export worker error');
   });
 
   return worker;

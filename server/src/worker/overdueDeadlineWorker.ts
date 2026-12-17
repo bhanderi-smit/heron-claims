@@ -2,6 +2,7 @@ import { Worker, type Job } from 'bullmq';
 import type { RowDataPacket } from 'mysql2/promise';
 import { writeAuditLog } from '../api/services/audit.js';
 import { getDbPool } from '../infra/db.js';
+import { createChildLogger } from '../infra/logger.js';
 import {
   enqueueEmailNotificationJob,
   OVERDUE_DEADLINE_SCAN_QUEUE,
@@ -106,17 +107,29 @@ export function createOverdueDeadlineWorker(
     },
   );
 
+  const log = createChildLogger({ worker: OVERDUE_DEADLINE_SCAN_QUEUE });
+
   worker.on('completed', (job, result) => {
     const r = result as { scannedOrgs?: number; notifiedClaims?: number } | undefined;
     if ((r?.notifiedClaims ?? 0) > 0 || job.data.source === 'MANUAL') {
-      console.log(
-        `[${instanceId}] overdue-deadline-scan job ${job.id} (${job.data.source}) completed: scanned ${r?.scannedOrgs ?? 0} org(s), notified ${r?.notifiedClaims ?? 0} claim(s)`,
+      log.info(
+        {
+          event: 'worker.overdue_scan.completed',
+          jobId: job.id,
+          source: job.data.source,
+          scannedOrgs: r?.scannedOrgs ?? 0,
+          notifiedClaims: r?.notifiedClaims ?? 0,
+        },
+        'Overdue deadline scan completed',
       );
     }
   });
 
   worker.on('failed', (job, err) => {
-    console.error(`[${instanceId}] overdue-deadline-scan job ${job?.id ?? 'unknown'} failed:`, err);
+    log.error(
+      { err, event: 'worker.job_failed', jobId: job?.id ?? 'unknown' },
+      'Overdue deadline scan job failed',
+    );
   });
 
   return worker;

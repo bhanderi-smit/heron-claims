@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { Request } from 'express';
 import { getEnv } from '../config/env.js';
+import { getLogger } from './logger.js';
 import { getReadyRedisClient } from './redis.js';
 
 export const RATE_LIMIT_WINDOW_MS = 60_000;
@@ -172,7 +173,10 @@ export async function consumeSlidingWindowRateLimit(
     };
   } catch (err) {
     if (failOpen) {
-      console.error(`[rateLimiter] Redis unavailable during consume (${options.key}); failing open:`, err);
+      getLogger().warn(
+        { err, event: 'ratelimit.redis_fail_open', op: 'consume', key: options.key },
+        'Redis unavailable during rate-limit consume; failing open',
+      );
       return buildDegradedAllowResult(safeLimit, windowMs, nowMs);
     }
     throw err;
@@ -207,7 +211,10 @@ export async function peekSlidingWindowRateLimit(
     };
   } catch (err) {
     if (failOpen) {
-      console.error(`[rateLimiter] Redis unavailable during peek (${options.key}); failing open:`, err);
+      getLogger().warn(
+        { err, event: 'ratelimit.redis_fail_open', op: 'peek', key: options.key },
+        'Redis unavailable during rate-limit peek; failing open',
+      );
       return buildDegradedAllowResult(safeLimit, windowMs, nowMs);
     }
     throw err;
@@ -219,7 +226,10 @@ export async function resetRateLimitKey(key: string): Promise<void> {
     const redis = await getReadyRedisClient();
     await redis.del(key);
   } catch (err) {
-    console.error(`[rateLimiter] Failed to reset key (${key}):`, err);
+    getLogger().warn(
+      { err, event: 'ratelimit.reset_failed', key },
+      'Failed to reset rate-limit key in Redis',
+    );
   }
 }
 

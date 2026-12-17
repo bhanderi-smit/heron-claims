@@ -4,6 +4,7 @@ import { getEnv } from '../config/env.js';
 import { computeWebhookSignature } from '../domain/apiKeyUtils.js';
 import { SsrfValidationError, validateWebhookUrl } from '../domain/ssrf.js';
 import { getDbPool } from '../infra/db.js';
+import { createChildLogger } from '../infra/logger.js';
 import {
   WEBHOOK_DELIVERY_QUEUE,
   WEBHOOK_MAX_ATTEMPTS,
@@ -225,16 +226,25 @@ export function createWebhookDeliveryWorker(
     },
   );
 
+  const log = createChildLogger({ worker: queueName });
+
   worker.on('failed', (job, err) => {
     if (queueName === WEBHOOK_DELIVERY_QUEUE) {
-      console.warn(
-        `[${instanceId}] webhook-delivery job ${job?.id ?? 'unknown'} attempt ${job?.attemptsMade ?? '?'} failed: ${err.message}`,
+      log.warn(
+        {
+          err,
+          event: 'worker.webhook_delivery.attempt_failed',
+          jobId: job?.id ?? 'unknown',
+          deliveryId: job?.data?.deliveryId,
+          attemptsMade: job?.attemptsMade ?? 0,
+        },
+        'Webhook delivery attempt failed',
       );
     }
   });
 
   worker.on('error', (err) => {
-    console.error(`[${instanceId}] webhook-delivery worker error:`, err);
+    log.error({ err, event: 'worker.error' }, 'Webhook delivery worker error');
   });
 
   return worker;

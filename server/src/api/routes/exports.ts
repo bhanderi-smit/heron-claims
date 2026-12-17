@@ -2,6 +2,7 @@ import { Router, type Request, type Response } from 'express';
 import type { RowDataPacket } from 'mysql2/promise';
 import type { ExportJobStatus } from '../../domain/enums.js';
 import { getDbPool } from '../../infra/db.js';
+import { getLogger } from '../../infra/logger.js';
 import { getObjectStream } from '../../infra/s3.js';
 import { conflict, forbidden, notFound } from '../errors.js';
 import { requireAuth } from '../middleware/auth.js';
@@ -156,7 +157,15 @@ export function createExportsRouter(): Router {
     });
 
     stream.on('error', (err) => {
-      console.error(`[exports] S3 stream error for export ${job.id}:`, err);
+      getLogger().error(
+        {
+          err,
+          event: 'export.s3_stream_error',
+          exportJobId: job.id,
+          organisationId: auth.organisationId,
+        },
+        'Failed to stream exported CSV from S3',
+      );
       if (!res.headersSent) {
         res.status(502).json({
           error: {

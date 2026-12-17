@@ -4,6 +4,7 @@ import { writeAuditLog } from '../api/services/audit.js';
 import type { ApproverGroupType, ClaimPriority, ClaimStatus, ExtractionStatus } from '../domain/enums.js';
 import { extractClaimFromPdfBuffer } from '../domain/pdfExtractor.js';
 import { getDbPool } from '../infra/db.js';
+import { createChildLogger } from '../infra/logger.js';
 import { PDF_EXTRACTION_QUEUE, type PdfExtractionJobData } from '../infra/queues.js';
 import { getBullMqConnectionOptions } from '../infra/redis.js';
 import { getObjectBuffer } from '../infra/s3.js';
@@ -218,10 +219,19 @@ export function createPdfExtractionWorker(instanceId: string): Worker<PdfExtract
     },
   );
 
+  const log = createChildLogger({ worker: PDF_EXTRACTION_QUEUE });
+
   worker.on('failed', (job, err) => {
     const errorMessage = err?.message ? err.message.slice(0, 1000) : 'PDF extraction failed';
-    console.error(
-      `[${instanceId}] pdf-extraction job ${job?.id ?? 'unknown'} failed (attempt ${job?.attemptsMade ?? 0}): ${errorMessage}`,
+    log.error(
+      {
+        err,
+        event: 'worker.job_failed',
+        jobId: job?.id ?? 'unknown',
+        claimId: job?.data?.claimId,
+        attemptsMade: job?.attemptsMade ?? 0,
+      },
+      'PDF extraction job failed',
     );
 
     if (!job || err instanceof UnrecoverableError) return;
@@ -229,13 +239,16 @@ export function createPdfExtractionWorker(instanceId: string): Worker<PdfExtract
     if (job.attemptsMade >= maxAttempts) {
       const { claimId, organisationId } = job.data;
       void markExtractionFailed(claimId, organisationId, errorMessage).catch((dbErr) => {
-        console.error(`[${instanceId}] Failed to persist extraction FAILED status:`, dbErr);
+        log.error(
+          { err: dbErr, event: 'worker.pdf_extraction.persist_failed_error', claimId, organisationId },
+          'Failed to persist extraction FAILED status',
+        );
       });
     }
   });
 
   worker.on('error', (err) => {
-    console.error(`[${instanceId}] pdf-extraction worker error:`, err);
+    log.error({ err, event: 'worker.error' }, 'PDF extraction worker error');
   });
 
   return worker;

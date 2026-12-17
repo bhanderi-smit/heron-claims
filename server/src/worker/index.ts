@@ -2,6 +2,7 @@ import http from 'node:http';
 import { getEnv } from '../config/env.js';
 import { closeDbPool, getDbPool } from '../infra/db.js';
 import { checkReadiness } from '../infra/health.js';
+import { initLogger } from '../infra/logger.js';
 import { closeMailer } from '../infra/mailer.js';
 import {
   attachWorkerMetrics,
@@ -28,6 +29,7 @@ import { createPdfExtractionWorker } from './pdfExtractionWorker.js';
 import { createWebhookDeliveryWorker } from './webhookDeliveryWorker.js';
 
 const env = getEnv();
+const logger = initLogger('worker');
 
 // Initialize backing clients, metrics registry, and BullMQ consumers
 getDbPool();
@@ -49,12 +51,16 @@ attachWorkerMetrics(csvExportWorker, CSV_EXPORT_QUEUE);
 
 void registerOverdueScanRepeatableJob()
   .then(() => {
-    console.log(
-      `[${env.INSTANCE_ID}] Registered repeatable overdue-deadline-scan scheduler (* * * * *)`,
+    logger.info(
+      { event: 'worker.scheduler_registered', queue: OVERDUE_DEADLINE_SCAN_QUEUE, pattern: '* * * * *' },
+      'Registered repeatable overdue-deadline-scan scheduler',
     );
   })
   .catch((err) => {
-    console.error(`[${env.INSTANCE_ID}] Failed to register overdue-deadline-scan scheduler:`, err);
+    logger.error(
+      { err, event: 'worker.scheduler_register_failed', queue: OVERDUE_DEADLINE_SCAN_QUEUE },
+      'Failed to register overdue-deadline-scan scheduler',
+    );
   });
 
 const healthServer = http.createServer((req, res) => {
@@ -119,8 +125,19 @@ const healthServer = http.createServer((req, res) => {
 });
 
 healthServer.listen(env.WORKER_HEALTH_PORT, '0.0.0.0', () => {
-  console.log(
-    `[${env.INSTANCE_ID}] Worker health server listening on port ${env.WORKER_HEALTH_PORT} (pdf-extraction, email-notification, webhook-delivery, csv-export, overdue-deadline-scan active)`,
+  logger.info(
+    {
+      event: 'worker.listening',
+      port: env.WORKER_HEALTH_PORT,
+      queues: [
+        PDF_EXTRACTION_QUEUE,
+        EMAIL_NOTIFICATION_QUEUE,
+        WEBHOOK_DELIVERY_QUEUE,
+        CSV_EXPORT_QUEUE,
+        OVERDUE_DEADLINE_SCAN_QUEUE,
+      ],
+    },
+    'Worker health server listening and BullMQ consumers active',
   );
 });
 
@@ -129,7 +146,7 @@ let shuttingDown = false;
 async function shutdown(signal: string): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
-  console.log(`[${env.INSTANCE_ID}] Received ${signal}; shutting down worker...`);
+  logger.info({ event: 'worker.shutdown', signal }, 'Received signal; shutting down worker');
 
   await new Promise<void>((resolve) => {
     healthServer.close(() => resolve());

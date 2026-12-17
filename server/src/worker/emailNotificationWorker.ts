@@ -2,6 +2,7 @@ import { Worker, type Job } from 'bullmq';
 import type { RowDataPacket } from 'mysql2/promise';
 import type { ApproverGroupType, ClaimPriority, ClaimStatus, UserRole } from '../domain/enums.js';
 import { getDbPool } from '../infra/db.js';
+import { createChildLogger } from '../infra/logger.js';
 import { sendNotificationEmail } from '../infra/mailer.js';
 import { EMAIL_NOTIFICATION_QUEUE, type EmailNotificationJobData } from '../infra/queues.js';
 import { getBullMqConnectionOptions } from '../infra/redis.js';
@@ -432,17 +433,33 @@ export function createEmailNotificationWorker(
     },
   );
 
+  const log = createChildLogger({ worker: EMAIL_NOTIFICATION_QUEUE });
+
   worker.on('completed', (job, result) => {
     const r = result as { sent?: boolean; recipientCount?: number } | undefined;
-    console.log(
-      `[${instanceId}] email-notification job ${job.id} (${job.data.type}) completed (sent=${String(r?.sent)}, recipients=${r?.recipientCount ?? 0})`,
+    log.debug(
+      {
+        event: 'worker.email.completed',
+        jobId: job.id,
+        emailType: job.data.type,
+        claimId: job.data.claimId,
+        sent: Boolean(r?.sent),
+        recipientCount: r?.recipientCount ?? 0,
+      },
+      'Email notification job completed',
     );
   });
 
   worker.on('failed', (job, err) => {
-    console.error(
-      `[${instanceId}] email-notification job ${job?.id ?? 'unknown'} (${job?.data?.type ?? 'unknown'}) failed:`,
-      err,
+    log.error(
+      {
+        err,
+        event: 'worker.job_failed',
+        jobId: job?.id ?? 'unknown',
+        emailType: job?.data?.type ?? 'unknown',
+        claimId: job?.data?.claimId,
+      },
+      'Email notification job failed',
     );
   });
 
