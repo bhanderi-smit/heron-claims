@@ -59,41 +59,11 @@ All seeded accounts share the demo password **`HeronDemo123!`**:
 
 API keys (`hc_live_<32hex>`) are stored only as SHA-256 hashes and the raw key is displayed **once** upon creation. Each key defaults to **`120 requests/minute`** (enforced via an atomic Redis sliding window returning `429 Too Many Requests` with `Retry-After` and `X-RateLimit-*` headers).
 
-#### Option A — Via the Web UI
 1. Sign in at `http://localhost:8080` as **Org 1 Admin** (`admin@heronhome.test` / `HeronDemo123!`).
 2. Open **Admin -> API Keys** (`/admin/api-keys`), click **Create API Key**, choose `READ_ONLY` or `READ_WRITE`, and copy the one-time `hc_live_...` secret.
 3. Sign out and repeat as **Org 2 Admin** (`admin@merlinproperty.test` / `HeronDemo123!`).
 
-#### Option B — Via `curl`
-```bash
-# Organisation 1 (Heron Home UK) — sign in as Admin and create a READ_WRITE partner API key
-ORG1_TOKEN=$(curl -sf -X POST http://localhost:8080/api/v1/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{"email":"admin@heronhome.test","password":"HeronDemo123!"}' \
-  | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
-
-curl -sf -X POST http://localhost:8080/api/v1/api-keys \
-  -H "Authorization: Bearer $ORG1_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"name":"Heron Partner Key","accessLevel":"READ_WRITE"}'
-
-# Organisation 2 (Merlin Property Insurance) — sign in as Admin and create a READ_WRITE partner API key
-ORG2_TOKEN=$(curl -sf -X POST http://localhost:8080/api/v1/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{"email":"admin@merlinproperty.test","password":"HeronDemo123!"}' \
-  | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
-
-curl -sf -X POST http://localhost:8080/api/v1/api-keys \
-  -H "Authorization: Bearer $ORG2_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"name":"Merlin Partner Key","accessLevel":"READ_WRITE"}'
-```
-
-Call the Public Partner API using the returned `rawKey`:
-```bash
-curl -i "http://localhost:8080/public/v1/claims?limit=5" \
-  -H "Authorization: Bearer <RAW_API_KEY>"
-```
+Pass the returned key on Public Partner API (`/public/v1/*`) requests via the `Authorization: Bearer <RAW_API_KEY>` header.
 
 ---
 
@@ -103,12 +73,6 @@ The Public Partner API (`/public/v1/*`) OpenAPI 3.1 specification is generated d
 
 - **OpenAPI 3.1 JSON**: `http://localhost:8080/openapi.json`
 - **Interactive Swagger UI**: `http://localhost:8080/docs`
-
-Documented Partner endpoints (`Authorization: Bearer hc_live_...`, `120 req/min/key` sliding window):
-- `GET /public/v1/claims` — Cursor-paginated claim list (`status`, `changedSince`, opaque base64url `cursor`, `limit` `1..100`)
-- `GET /public/v1/claims/{id}` — Single claim detail (strictly omitting policyholder DOB)
-- `POST /public/v1/claims` (`READ_WRITE`) — Multipart PDF upload (`<= 10 MB`) with optional unique `externalReference`
-- `POST /public/v1/claims/{id}/payments` (`READ_WRITE`) — Concurrency-safe payment recording (`SELECT ... FOR UPDATE`)
 
 ---
 
@@ -147,15 +111,16 @@ All **16 mandatory functional requirements** and **7 technical requirements** we
   - `seed-large.js` reuses 3 shared sample PDFs in S3 (`seed/shared/sample-{1,2,3}.pdf`) and executes 2,000-row batched multi-row `INSERT` transactions (`~45s` for 200,000 claims + ~360,000 child rows).
   - `GET /api/v1/reports/summary` computes exact DST-safe UTC month intervals for `org.timezone` in Node (avoiding MySQL named-zone `CONVERT_TZ` pitfalls on stock Docker images) and executes 5 covering-index aggregations (`p95 ~560ms` at 200k rows).
   - Async CSV exports (`POST /api/v1/claims/exports`) stream 2,000-row keyset cursor chunks through a Node `PassThrough` into `@aws-sdk/lib-storage` S3 multipart uploads (`~4s` for 200k rows with `< 80 MiB` worker RAM) and proxy downloads safely through Express (`GET /api/v1/exports/:id/download`).
+- **Rate Limiting & Structured Logging**:
+  - Distributed atomic Redis Lua sliding-window rate limiters shared across `api-1` and `api-2` protect login (`10` failed attempts / `15 min` per IP + hashed email + `120/min` IP ceiling), `/api/v1/*` (`300/min` per user + `600/min` IP guard), heavy actions (`10/min` exports, `30/min` uploads, `30/min` rule previews), and `/public/v1/*` (`30/min` invalid-key IP guard + per-key limits), while keeping `/health/*` and `/metrics` exempt.
+  - Both `api-1`/`api-2` and `worker` emit single-line `pino` NDJSON logs (`LOG_LEVEL=info`) with `instanceId`, end-to-end Nginx `X-Request-Id` correlation via `AsyncLocalStorage`, deep PII/secret/DOB redaction, and `debug`-level suppression of `200` health/metrics probes.
 
-### Optional Enhancements ("If You Have Time") & Production Hardening
-In addition to all 16 mandatory requirements and 7 technical requirements, **all 5 optional enhancements** from the brief—plus two production-hardening additions—have been implemented end-to-end:
+### Optional Enhancements ("If You Have Time")
+In addition to all 16 mandatory requirements and 7 technical requirements, **all 5 optional enhancements** from the brief have been implemented end-to-end:
 - **Live Dry-Run Preview of Draft Approval Rules (`ADMIN`, `DEF-1`)**: Read-only `POST /api/v1/approval-rules/preview` integrated into the Create/Edit rule modal on `/admin/approval-rules` (`Open Claims` vs `All Claims`, explicit preview + optional debounced auto-preview). Uses the exact shared domain rule engine, computes both direct matches and first-match-wins effective wins (accounting for higher-priority active rule shadowing and in-place `editingRuleId` edits), stays strictly DOB-free, and uses index-native bounded keyset scans (`10,000`-row cap in `2,000`-row chunks; `p95 ~69ms–132ms` on 200,000+ claims with zero filesorts).
 - **Webhook Delivery Log & Manual Replay (`ADMIN`, `DEF-2`)**: Expandable delivery log drawer per webhook on `/admin/webhooks` (`GET /api/v1/webhooks/:id/deliveries`, status/event filters, cursor pagination, DOB-sanitized payload preview) with a **Replay** button (`POST /api/v1/webhooks/:id/deliveries/:deliveryId/replay`) that validates active/SSRF status, preserves original delivery history, enqueues a fresh HMAC-SHA256 signed delivery, and logs `WEBHOOK_DELIVERY_REPLAYED`.
 - **Admin PDF Extraction Failures Queue & Retry (`ADMIN`, `DEF-3`)**: Dedicated `/admin/extraction-failures` page (`GET /api/v1/claims/extraction-failures`, backed by composite index `idx_claims_org_extraction_updated` for O(log N) lookups at 200k+ scale) and `POST /api/v1/claims/:id/retry-extraction` (plus inline Admin retry on Claim Detail) verifying S3 PDF existence, enforcing optimistic locking, incrementing `version`, re-enqueuing via version-scoped BullMQ `jobId` (`pdf-extract-<id>-v<version>`), auditing `CLAIM_EXTRACTION_RETRIED`, and updating live via Socket.IO.
 - **Prometheus `/metrics` Endpoint (`DEF-4`)**: Standard Prometheus text exposition (`prom-client`) at `http://localhost:8080/metrics` (and internal `worker:3001/metrics`) covering Node.js runtime metrics, normalized low-cardinality HTTP request counters & latency histograms (never raw UUIDs), rate-limit rejection counters (`heron_claims_rate_limit_exceeded_total{scope}`), active Socket.IO connections, BullMQ queue depth gauges across all 5 queues, and worker job outcomes/durations (with optional `METRICS_AUTH_TOKEN` Bearer protection).
-- **Multi-Tier Redis Sliding-Window Rate Limiting**: Distributed atomic Redis Lua (`ZSET`) rate limiters shared across `api-1` and `api-2` protect `POST /api/v1/auth/login` (`10` failed attempts / `15 min` per IP + hashed email checked pre-`bcrypt` & reset on success, plus `120/min` per-IP ceiling), authenticated `/api/v1/*` (`300/min` per user + `600/min` coarse IP guard), heavy actions (`10/min` CSV exports, `30/min` PDF uploads enforced before Multer, `30/min` rule previews), and `/public/v1/*` (`30/min` pre-DB invalid-key IP guard + per-key limits), while keeping `/health/*` and `/metrics` exempt (all configurable via `.env.example`, with `RATE_LIMIT_FAIL_OPEN=true` resilience).
-- **Structured JSON Logging (`pino`) & `X-Request-Id` Tracing**: Both `api-1`/`api-2` and `worker` emit single-line NDJSON logs (`LOG_LEVEL=info` default) with ISO timestamps, string log levels, `instanceId`, automatic `AsyncLocalStorage` `requestId` correlation (forwarded end-to-end from Nginx `X-Request-Id`), deep PII/secret redaction (passwords, Bearer tokens, API keys, webhook secrets, `policyholderDob`), and `debug`-level suppression of `200` `/health/*` and `/metrics` probes.
 - **Claim Comments with `@mentions` (`DEF-5`)**: Unified Comments & Notes section on Claim Detail backed by `GET/POST /api/v1/claims/:id/comments`, normalized `claim_comment_mentions` table, and claim-scoped `GET /api/v1/claims/:id/mentionable-users` autocomplete (keeping `/api/v1/users` strictly `ADMIN`-only). Resolves structured + `@email`/`@Full Name` mentions, enforces Adjuster visibility (blocking restricted Adjusters from receiving mention emails to prevent claim-data leakage), sends DOB-free `CLAIM_COMMENT_MENTION` Mailpit emails, logs `CLAIM_COMMENT_ADDED` without bumping `claims.version`, and streams live `COMMENT_ADDED` Socket.IO updates across `api-1` and `api-2`.
 
 ### What Was Intentionally Left Out
